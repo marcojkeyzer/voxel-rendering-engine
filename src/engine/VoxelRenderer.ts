@@ -1,0 +1,265 @@
+import { CLIP, BRICKS, MAX_LEVELS, QUERY_POINTS } from './constants.ts';
+import type { VoxelScene } from './Scene.ts';
+import { genWGSL, brickWGSL, queryWGSL } from './shaders/generate.ts';
+import { renderWGSL } from './shaders/render.ts';
+
+export interface CameraState {
+  pos: [number, number, number];
+  forward: [number, number, number];
+  right: [number, number, number];
+  up: [number, number, number];
+  fovY: number;
+}
+
+interface Job { level: number; min: number[]; size: number[] }
+
+const JOB_STRIDE = 256;
+const MAX_JOBS = 128;
+const TEX = 0x04 /* TEXTURE_BINDING */ | 0x08; /* STORAGE_BINDING */
+
+/**
+ * Scene-agnostic voxel clipmap renderer. DOM-free so it also runs headless (Node + Dawn).
+ */
+export class VoxelRenderer {
+  readonly device: GPUDevice;
+  readonly scene: VoxelScene;
+  readonly levels: number;
+  readonly origins: number[][];
+  readonly ready: boolean[];
+  lastJobs = 0;
+
+  private voxTex: GPUTexture;
+  private brickTex: GPUTexture;
+  private jobBuf: GPUBuffer;
+  private uBuf: GPUBuffer;
+  private uData = new ArrayBuffer(112 + 16 * MAX_LEVELS);
+  private genPipe!: GPUComputePipeline;
+  private brickPipe!: GPUComputePipeline;
+  private renderPipe!: GPURenderPipeline;
+  private queryPipe!: GPUComputePipeline;
+  private genBG!: GPUBindGroup;
+  private brickBG!: GPUBindGroup;
+  private renderBG!: GPUBindGroup;
+  private queryBG!: GPUBindGroup;
+  private qPts: GPUBuffer;
+  private qOut: GPUBuffer;
+  private qRead: GPUBuffer;
+  private qBusy = false;
+  private format: GPUTextureFormat;
+
+  constructor(device: GPUDevice, format: GPUTextureFormat, scene: VoxelScene) {
+    this.device = device;
+    this.format = format;
+    this.scene = scene;
+    this.levels = Math.min(scene.levels, MAX_LEVELS);
+    this.origins = Array.from({ length: this.levels }, () => [0, 0, 0]);
+    this.ready = new Array(this.levels).fill(false);
+    this.voxTex = device.createTexture({
+      size: [CLIP, CLIP, CLIP * this.levels], dimension: '3d', format: 'r32uint', usage: TEX,
+    });
+    this.brickTex = device.createTexture({
+      size: [BRICKS, BRICKS, BRICKS * this.levels], dimension: '3d', format: 'r32uint', usage: TEX,
+    });
+    this.jobBuf = device.createBuffer({ size: JOB_STRIDE * MAX_JOBS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.uBuf = device.createBuffer({ size: this.uData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.qPts = device.createBuffer({ size: QUERY_POINTS * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.qOut = device.createBuffer({ size: QUERY_POINTS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.qRead = device.createBuffer({ size: QUERY_POINTS * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  }
+
+  private async module(label: string, code: string): Promise<GPUShaderModule> {
+    const m = this.device.createShaderModule({ label, code });
+    const info = await m.getCompilationInfo();
+    const errs = info.messages.filter((x) => x.type === 'error');
+    for (const msg of info.messages) {
+      const line = code.split('\n')[msg.lineNum - 1] ?? '';
+      console[msg.type === 'error' ? 'error' : 'warn'](`[${label}] ${msg.lineNum}:${msg.linePos} ${msg.message}\n  ${line.trim()}`);
+    }
+    if (errs.length) throw new Error(`Shader "${label}" failed to compile: ${errs[0].message} (line ${errs[0].lineNum})`);
+    return m;
+  }
+
+  async init(): Promise<void> {
+    const d = this.device;
+    d.pushErrorScope('validation');
+    const C = GPUShaderStage.COMPUTE;
+    const genBGL = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: C, storageTexture: { access: 'write-only', format: 'r32uint', viewDimension: '3d' } },
+      { binding: 1, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 48 } },
+    ] });
+    const brickBGL = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: C, texture: { sampleType: 'uint', viewDimension: '3d' } },
+      { binding: 1, visibility: C, storageTexture: { access: 'write-only', format: 'r32uint', viewDimension: '3d' } },
+      { binding: 2, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 48 } },
+    ] });
+    const F = GPUShaderStage.FRAGMENT;
+    const renderBGL = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
+      { binding: 2, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
+    ] });
+
+    const [genM, brickM, renderM, queryM] = await Promise.all([
+      this.module('generate', genWGSL(this.scene.wgsl)),
+      this.module('bricks', brickWGSL),
+      this.module('render', renderWGSL),
+      this.module('query', queryWGSL(this.scene.wgsl)),
+    ]);
+
+    this.genPipe = await d.createComputePipelineAsync({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [genBGL] }), compute: { module: genM, entryPoint: 'main' },
+    });
+    this.brickPipe = await d.createComputePipelineAsync({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [brickBGL] }), compute: { module: brickM, entryPoint: 'main' },
+    });
+    this.renderPipe = await d.createRenderPipelineAsync({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [renderBGL] }),
+      vertex: { module: renderM, entryPoint: 'vs' },
+      fragment: { module: renderM, entryPoint: 'fs', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    this.queryPipe = await d.createComputePipelineAsync({ layout: 'auto', compute: { module: queryM, entryPoint: 'main' } });
+
+    const voxView = this.voxTex.createView();
+    const brickView = this.brickTex.createView();
+    this.genBG = d.createBindGroup({ layout: genBGL, entries: [
+      { binding: 0, resource: voxView }, { binding: 1, resource: { buffer: this.jobBuf, size: 48 } },
+    ] });
+    this.brickBG = d.createBindGroup({ layout: brickBGL, entries: [
+      { binding: 0, resource: voxView }, { binding: 1, resource: brickView },
+      { binding: 2, resource: { buffer: this.jobBuf, size: 48 } },
+    ] });
+    this.renderBG = d.createBindGroup({ layout: renderBGL, entries: [
+      { binding: 0, resource: { buffer: this.uBuf } }, { binding: 1, resource: voxView }, { binding: 2, resource: brickView },
+    ] });
+    this.queryBG = d.createBindGroup({ layout: this.queryPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: this.qPts } }, { binding: 1, resource: { buffer: this.qOut } },
+    ] });
+    const err = await d.popErrorScope();
+    if (err) throw new Error('Pipeline setup failed: ' + err.message);
+  }
+
+  voxelSize(level: number): number { return this.scene.baseVoxelSize * 2 ** level; }
+  get readyLevels(): number { return this.ready.filter(Boolean).length; }
+
+  /** Recenters every clipmap level on the camera and returns the regions that need regenerating. */
+  private planJobs(cam: number[], initBudget: number): Job[] {
+    const jobs: Job[] = [];
+    for (let L = 0; L < this.levels; L++) {
+      const vs = this.voxelSize(L);
+      const want = [0, 1, 2].map((i) => Math.floor(cam[i] / vs / 8) * 8 - CLIP / 2);
+      const cur = this.origins[L];
+      if (!this.ready[L]) {
+        this.origins[L] = want;
+        if (initBudget > 0 && jobs.length < MAX_JOBS) {
+          initBudget--;
+          jobs.push({ level: L, min: want, size: [CLIP, CLIP, CLIP] });
+          this.ready[L] = true;
+        }
+        continue;
+      }
+      const dlt = want.map((w, i) => w - cur[i]);
+      if (dlt.every((x) => x === 0)) continue;
+      if (jobs.length + 3 > MAX_JOBS) continue; // defer to next frame
+      if (dlt.some((x) => Math.abs(x) >= CLIP)) {
+        jobs.push({ level: L, min: want, size: [CLIP, CLIP, CLIP] });
+      } else {
+        for (let a = 0; a < 3; a++) {
+          if (dlt[a] === 0) continue;
+          const min = [...want];
+          const size = [CLIP, CLIP, CLIP];
+          if (dlt[a] > 0) { min[a] = cur[a] + CLIP; size[a] = dlt[a]; } else { min[a] = want[a]; size[a] = -dlt[a]; }
+          jobs.push({ level: L, min, size });
+        }
+      }
+      this.origins[L] = want;
+    }
+    return jobs;
+  }
+
+  /** Encodes clipmap streaming + the final image. */
+  encodeFrame(enc: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
+    cam: CameraState, time: number, sunDir: number[], initBudget = 1): void {
+    const jobs = this.planJobs(cam.pos, initBudget);
+    this.lastJobs = jobs.length;
+    if (jobs.length) {
+      const buf = new ArrayBuffer(jobs.length * JOB_STRIDE);
+      jobs.forEach((j, k) => {
+        const iv = new Int32Array(buf, k * JOB_STRIDE, 8);
+        iv.set([j.min[0], j.min[1], j.min[2], j.level, j.size[0], j.size[1], j.size[2], 0]);
+        new Float32Array(buf, k * JOB_STRIDE + 32, 4).set([this.voxelSize(j.level), time, 0, 0]);
+      });
+      this.device.queue.writeBuffer(this.jobBuf, 0, buf);
+      const gp = enc.beginComputePass();
+      gp.setPipeline(this.genPipe);
+      jobs.forEach((j, k) => {
+        gp.setBindGroup(0, this.genBG, [k * JOB_STRIDE]);
+        gp.dispatchWorkgroups(Math.ceil(j.size[0] / 8), Math.ceil(j.size[2] / 8), 1);
+      });
+      gp.end();
+      const bp = enc.beginComputePass();
+      bp.setPipeline(this.brickPipe);
+      jobs.forEach((j, k) => {
+        bp.setBindGroup(0, this.brickBG, [k * JOB_STRIDE]);
+        bp.dispatchWorkgroups(Math.ceil(j.size[0] / 32), Math.ceil(j.size[1] / 32), Math.ceil(j.size[2] / 32));
+      });
+      bp.end();
+    }
+
+    const f = new Float32Array(this.uData);
+    const iv = new Int32Array(this.uData);
+    f.set([...cam.pos, 0, ...cam.forward, 0, ...cam.right, 0, ...cam.up, 0], 0);
+    f.set([width, height, Math.tan(cam.fovY / 2), width / height], 16);
+    f.set([sunDir[0], sunDir[1], sunDir[2], time], 20);
+    f.set([this.scene.baseVoxelSize, this.levels, this.scene.waterLevel ?? -1e9, this.scene.maxY], 24);
+    for (let L = 0; L < this.levels; L++) iv.set([...this.origins[L], 0], 28 + L * 4);
+    this.device.queue.writeBuffer(this.uBuf, 0, this.uData);
+
+    const rp = enc.beginRenderPass({ colorAttachments: [{
+      view: target, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 },
+    }] });
+    rp.setPipeline(this.renderPipe);
+    rp.setBindGroup(0, this.renderBG);
+    rp.draw(3);
+    rp.end();
+  }
+
+  /** Evaluates scene_height on the GPU for up to 64 points. Returns null if a query is in flight. */
+  async queryHeights(points: [number, number][]): Promise<Float32Array | null> {
+    if (this.qBusy) return null;
+    this.qBusy = true;
+    const pts = new Float32Array(QUERY_POINTS * 2);
+    points.slice(0, QUERY_POINTS).forEach((p, i) => pts.set(p, i * 2));
+    this.device.queue.writeBuffer(this.qPts, 0, pts);
+    const enc = this.device.createCommandEncoder();
+    const cp = enc.beginComputePass();
+    cp.setPipeline(this.queryPipe);
+    cp.setBindGroup(0, this.queryBG);
+    cp.dispatchWorkgroups(1);
+    cp.end();
+    enc.copyBufferToBuffer(this.qOut, 0, this.qRead, 0, QUERY_POINTS * 4);
+    this.device.queue.submit([enc.finish()]);
+    await this.qRead.mapAsync(GPUMapMode.READ);
+    const out = new Float32Array(this.qRead.getMappedRange().slice(0));
+    this.qRead.unmap();
+    this.qBusy = false;
+    return out.subarray(0, points.length);
+  }
+}
+
+export function cameraBasis(pos: [number, number, number], yaw: number, pitch: number, fovY: number): CameraState {
+  const cp = Math.cos(pitch);
+  const fwd: [number, number, number] = [Math.sin(yaw) * cp, Math.sin(pitch), Math.cos(yaw) * cp];
+  const rl = Math.hypot(fwd[2], fwd[0]);
+  const right: [number, number, number] = [fwd[2] / rl, 0, -fwd[0] / rl];
+  const up: [number, number, number] = [
+    fwd[1] * right[2] - fwd[2] * right[1],
+    fwd[2] * right[0] - fwd[0] * right[2],
+    fwd[0] * right[1] - fwd[1] * right[0],
+  ];
+  return { pos, forward: fwd, right, up, fovY };
+}
+
+export function sunDirection(elevation: number, azimuth: number): number[] {
+  return [Math.cos(elevation) * Math.sin(azimuth), Math.sin(elevation), Math.cos(elevation) * Math.cos(azimuth)];
+}

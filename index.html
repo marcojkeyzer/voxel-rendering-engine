@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voxel Engine</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: ui-monospace, Consolas, monospace; }
+    canvas { width: 100%; height: 100%; display: block; }
+    #hud { position: fixed; top: 10px; left: 10px; color: #eee; font-size: 12px; line-height: 1.5;
+      background: rgba(0,0,0,0.45); padding: 8px 12px; border-radius: 6px; white-space: pre; pointer-events: none; }
+    #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: #fff; font-size: 18px; background: rgba(0,0,0,0.35); cursor: pointer; text-align: center; }
+    #overlay.hidden { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="gfx"></canvas>
+  <div id="hud"></div>
+  <div id="overlay">Loading…</div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

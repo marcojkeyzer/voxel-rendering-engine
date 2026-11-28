@@ -1,0 +1,336 @@
+import { CLIP, BRICK, BRICKS, MAX_LEVELS } from '../constants.ts';
+import { noiseWGSL } from './noise.ts';
+
+// Scene-agnostic renderer: hierarchical DDA through nested clipmap levels
+// (fine near the camera, doubling each level), shadows, AO, sky, water, fog.
+export const renderWGSL = noiseWGSL + /* wgsl */ `
+const S: i32 = ${CLIP};
+const SM: i32 = ${CLIP - 1};
+const NB: i32 = ${BRICKS};
+const BM: i32 = ${BRICKS - 1};
+const BS: f32 = ${BRICK}.0;
+const MAX_STEPS: i32 = 900;
+const MAT_ROCK: u32 = 2u;
+const MAT_LEAF: u32 = 4u;
+const MAT_GRASS: u32 = 5u;
+const MAT_SNOW: u32 = 6u;
+
+struct U {
+  camPos: vec4f, camFwd: vec4f, camRight: vec4f, camUp: vec4f,
+  res: vec4f,     // width, height, tanHalfFov, aspect
+  sun: vec4f,     // dir.xyz, time
+  params: vec4f,  // baseVoxelSize, numLevels, waterLevel, maxY
+  origins: array<vec4i, ${MAX_LEVELS}>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var vox: texture_3d<u32>;
+@group(0) @binding(2) var bricks: texture_3d<u32>;
+
+struct Hit { t: f32, vox: u32, level: i32, n: vec3f, ok: bool }
+var<private> gSteps: i32;
+
+fn vsOf(L: i32) -> f32 { return u.params.x * exp2(f32(L)); }
+fn voxAt(L: i32, v: vec3i) -> u32 {
+  let c = v & vec3i(SM);
+  return textureLoad(vox, vec3i(c.x, c.y, c.z + L * S), 0).r;
+}
+fn brickAt(L: i32, b: vec3i) -> bool {
+  let c = b & vec3i(BM);
+  return textureLoad(bricks, vec3i(c.x, c.y, c.z + L * NB), 0).r != 0u;
+}
+fn inLevel(L: i32, v: vec3i) -> bool {
+  let d = v - u.origins[L].xyz;
+  return all(d >= vec3i(0)) && all(d < vec3i(S));
+}
+fn occ(L: i32, v: vec3i) -> f32 {
+  if (!inLevel(L, v)) { return 0.0; }
+  return select(0.0, 1.0, (voxAt(L, v) >> 24u) != 0u);
+}
+
+fn marchVoxels(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32, nIn: vec3f) -> Hit {
+  var h: Hit; h.ok = false;
+  let vs = vsOf(L);
+  let p = ro + rd * (t0 + vs * 1e-3);
+  var cell = vec3i(floor(p / vs));
+  let st = vec3i(sign(rd));
+  let tD = abs(vec3f(vs) * invd);
+  var tN = ((vec3f(cell) + step(vec3f(0.0), rd)) * vs - ro) * invd;
+  var t = t0;
+  var n = nIn;
+  loop {
+    if (t >= t1 || gSteps >= MAX_STEPS) { break; }
+    gSteps += 1;
+    let v = voxAt(L, cell);
+    if ((v >> 24u) != 0u) { h.ok = true; h.t = t; h.vox = v; h.level = L; h.n = n; return h; }
+    if (tN.x < tN.y && tN.x < tN.z) { cell.x += st.x; t = tN.x; tN.x += tD.x; n = vec3f(-f32(st.x), 0.0, 0.0); }
+    else if (tN.y < tN.z) { cell.y += st.y; t = tN.y; tN.y += tD.y; n = vec3f(0.0, -f32(st.y), 0.0); }
+    else { cell.z += st.z; t = tN.z; tN.z += tD.z; n = vec3f(0.0, 0.0, -f32(st.z)); }
+  }
+  return h;
+}
+
+fn marchLevel(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32) -> Hit {
+  var h: Hit; h.ok = false;
+  let bs = vsOf(L) * BS;
+  let p = ro + rd * (t0 + bs * 1e-4);
+  var cell = vec3i(floor(p / bs));
+  let st = vec3i(sign(rd));
+  let tD = abs(vec3f(bs) * invd);
+  var tN = ((vec3f(cell) + step(vec3f(0.0), rd)) * bs - ro) * invd;
+  var t = t0;
+  var n = vec3f(0.0);
+  loop {
+    if (t >= t1 || gSteps >= MAX_STEPS) { break; }
+    gSteps += 1;
+    if (brickAt(L, cell)) {
+      let te = min(min(tN.x, min(tN.y, tN.z)), t1);
+      let r = marchVoxels(ro, rd, invd, t, te, L, n);
+      if (r.ok) { return r; }
+    }
+    if (tN.x < tN.y && tN.x < tN.z) { cell.x += st.x; t = tN.x; tN.x += tD.x; n = vec3f(-f32(st.x), 0.0, 0.0); }
+    else if (tN.y < tN.z) { cell.y += st.y; t = tN.y; tN.y += tD.y; n = vec3f(0.0, -f32(st.y), 0.0); }
+    else { cell.z += st.z; t = tN.z; tN.z += tD.z; n = vec3f(0.0, 0.0, -f32(st.z)); }
+  }
+  return h;
+}
+
+// Walk outward through the clipmap: each level only covers what the finer one did not.
+fn trace(ro: vec3f, rd: vec3f, tMin: f32, tMax: f32, L0: i32) -> Hit {
+  var h: Hit; h.ok = false;
+  let invd = 1.0 / rd;
+  var t = tMin;
+  let nL = i32(u.params.y);
+  for (var L = L0; L < nL; L++) {
+    let vs = vsOf(L);
+    let o = vec3f(u.origins[L].xyz);
+    let ta = (o * vs - ro) * invd;
+    let tb = ((o + f32(S)) * vs - ro) * invd;
+    let tn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+    let tf = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    let a = max(t, tn);
+    let b = min(tf, tMax);
+    if (b > a) {
+      let r = marchLevel(ro, rd, invd, a, b, L);
+      if (r.ok) { return r; }
+    }
+    t = max(t, tf);
+    if (t >= tMax || gSteps >= MAX_STEPS) { break; }
+  }
+  return h;
+}
+
+fn fixDir(d: vec3f) -> vec3f {
+  var r = d;
+  if (abs(r.x) < 1e-5) { r.x = 1e-5; }
+  if (abs(r.y) < 1e-5) { r.y = 1e-5; }
+  if (abs(r.z) < 1e-5) { r.z = 1e-5; }
+  return r;
+}
+
+// ---------------------------------------------------------------- lighting
+fn sunColor() -> vec3f {
+  let sy = u.sun.y;
+  let warm = mix(vec3f(1.0, 0.42, 0.14), vec3f(1.0, 0.94, 0.86), smoothstep(0.0, 0.45, sy));
+  return warm * 3.2 * smoothstep(-0.04, 0.06, sy);
+}
+
+fn skyBase(rd: vec3f) -> vec3f {
+  let sy = u.sun.y;
+  let y = clamp(rd.y, 0.0, 1.0);
+  let zen = vec3f(0.16, 0.33, 0.72);
+  var hor = vec3f(0.62, 0.74, 0.88);
+  hor = mix(hor, vec3f(0.98, 0.58, 0.32), (1.0 - smoothstep(0.0, 0.35, sy)) * 0.75);
+  var col = mix(hor, zen, pow(y, 0.45));
+  let mu = max(dot(rd, u.sun.xyz), 0.0);
+  col += sunColor() * (0.06 * pow(mu, 4.0) + 0.22 * pow(mu, 48.0));
+  col *= 0.05 + 0.95 * smoothstep(-0.25, 0.08, sy);
+  if (rd.y < 0.0) { col *= mix(1.0, 0.55, clamp(-rd.y * 3.0, 0.0, 1.0)); }
+  return col * 1.15;
+}
+
+fn sky(ro: vec3f, rd: vec3f, sunDisk: bool) -> vec3f {
+  var col = skyBase(rd);
+  if (rd.y > 0.0) {
+    // cloud layer
+    let tc = (2600.0 - ro.y) / rd.y;
+    let cp = (ro.xz + rd.xz * tc) * 0.00025 + vec2f(u.sun.w * 0.004, u.sun.w * 0.002);
+    let c = fbm2(cp, 6) * 0.5 + 0.5;
+    let cover = smoothstep(0.48, 0.75, c) * smoothstep(0.0, 0.12, rd.y);
+    let lit = mix(vec3f(0.55, 0.6, 0.68), vec3f(1.0), smoothstep(0.45, 0.8, c)) * (0.35 + 0.65 * sunColor() / 3.2);
+    col = mix(col, lit * 1.25, cover * 0.85);
+    if (sunDisk) {
+      let mu = dot(rd, u.sun.xyz);
+      col += sunColor() * 18.0 * smoothstep(0.99985, 0.99995, mu) * (1.0 - cover);
+    }
+  }
+  return col;
+}
+
+fn applyFog(col: vec3f, ro: vec3f, rd: vec3f, t: f32) -> vec3f {
+  let a = 0.00022;
+  let b = 0.0022;
+  var fogAmt: f32;
+  if (abs(rd.y) < 1e-4) { fogAmt = a * exp(-ro.y * b) * t; }
+  else { fogAmt = a * exp(-ro.y * b) * (1.0 - exp(-t * rd.y * b)) / (rd.y * b); }
+  fogAmt = 1.0 - exp(-max(fogAmt, 0.0));
+  let mu = max(dot(rd, u.sun.xyz), 0.0);
+  let fogCol = skyBase(normalize(vec3f(rd.x, 0.03, rd.z))) + sunColor() * 0.12 * pow(mu, 8.0);
+  return mix(col, fogCol, fogAmt);
+}
+
+fn domAxis(d: vec3f) -> vec3f {
+  let a = abs(d);
+  if (a.x > a.y && a.x > a.z) { return vec3f(sign(d.x), 0.0, 0.0); }
+  if (a.y > a.z) { return vec3f(0.0, sign(d.y), 0.0); }
+  return vec3f(0.0, 0.0, sign(d.z));
+}
+
+fn shade(ro: vec3f, rd: vec3f, h: Hit) -> vec3f {
+  let L = h.level;
+  let nL = i32(u.params.y);
+  let vs = vsOf(L);
+  let p = ro + rd * h.t;
+  var faceN = h.n;
+  if (dot(faceN, faceN) < 0.5) { faceN = -domAxis(rd); }
+  let cell = vec3i(floor((p - faceN * 0.5 * vs) / vs));
+  let mat = h.vox >> 24u;
+
+  // smooth normal + cavity from the 3x3x3 neighbourhood
+  var g = vec3f(0.0);
+  var cnt = 0.0;
+  for (var dz = -1; dz <= 1; dz++) {
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        let d = vec3i(dx, dy, dz);
+        if (dx == 0 && dy == 0 && dz == 0) { continue; }
+        let o = occ(L, cell + d);
+        g -= vec3f(d) * o * inverseSqrt(f32(dx * dx + dy * dy + dz * dz));
+        cnt += o;
+      }
+    }
+  }
+  var n = faceN;
+  if (length(g) > 0.5) {
+    n = normalize(mix(faceN, normalize(g), select(0.7, 0.4, mat == MAT_LEAF)));
+  }
+  if (dot(n, -rd) < 0.0) { n = normalize(n + faceN); }
+  var ao = clamp(1.25 - cnt / 20.0, 0.35, 1.0);
+
+  // large-scale occlusion from coarser levels
+  for (var k = 1; k <= 3; k++) {
+    let L2 = min(L + k, nL - 1);
+    let vs2 = vsOf(L2);
+    let s = vec3i(floor((p + n * vs2 * 0.9) / vs2));
+    ao *= 1.0 - 0.22 * occ(L2, s);
+  }
+
+  let c8 = vec3f(f32(h.vox & 255u), f32((h.vox >> 8u) & 255u), f32((h.vox >> 16u) & 255u)) / 255.0;
+  let albedo = c8 * c8;
+  let ld = u.sun.xyz;
+  let sunC = sunColor();
+
+  // shadow ray (own step budget)
+  var shadow = 0.0;
+  if (ld.y > -0.05) {
+    gSteps = MAX_STEPS - 260;
+    let sp = p + faceN * vs * 0.51 + n * vs * 0.3;
+    let tMax = max((u.params.w - sp.y) / max(ld.y, 0.02), 0.0);
+    let sh = trace(sp, fixDir(ld), 0.0, tMax, L);
+    shadow = select(1.0, 0.0, sh.ok);
+  }
+
+  let ndl = dot(n, ld);
+  var diff = max(ndl, 0.0);
+  if (mat == MAT_LEAF || mat == MAT_GRASS) { diff = max((ndl + 0.45) / 1.45, 0.0); }
+  let skyC = skyBase(vec3f(0.0, 1.0, 0.0)) * 0.55 + skyBase(normalize(vec3f(ld.x, 0.3, ld.z))) * 0.25;
+  let skyL = skyC * ao * (0.55 + 0.45 * n.y);
+  let bounce = vec3f(0.18, 0.2, 0.12) * sunC * 0.06 * (0.5 - 0.5 * n.y) * ao;
+  var col = albedo * (sunC * diff * shadow + skyL + bounce);
+
+  // foliage transmission when looking toward the sun
+  if (mat == MAT_LEAF || mat == MAT_GRASS) {
+    let tr = pow(max(dot(rd, ld), 0.0), 4.0);
+    col += albedo * vec3f(1.1, 1.3, 0.6) * sunC * tr * 0.35 * (0.3 + 0.7 * shadow) * ao;
+  }
+  // specular for rock/snow
+  if (mat == MAT_ROCK || mat == MAT_SNOW) {
+    let hv = normalize(ld - rd);
+    let sp = pow(max(dot(n, hv), 0.0), select(24.0, 64.0, mat == MAT_SNOW)) * select(0.05, 0.25, mat == MAT_SNOW);
+    col += sunC * sp * shadow;
+  }
+  return col;
+}
+
+fn waterH(xz: vec2f, t: f32) -> f32 {
+  return noise2(xz * 0.12 + vec2f(t * 0.25, t * 0.17)) * 0.5
+       + noise2(xz * 0.55 - vec2f(t * 0.45, -t * 0.35)) * 0.18
+       + noise2(xz * 2.3 + vec2f(t * 0.9, t * 0.6)) * 0.05;
+}
+
+fn shadeWater(ro: vec3f, rd: vec3f, tw: f32, under: vec3f, depthT: f32) -> vec3f {
+  let p = ro + rd * tw;
+  let tm = u.sun.w;
+  let amp = 1.0 / (1.0 + tw * 0.015);
+  let e = 0.08;
+  let h0 = waterH(p.xz, tm);
+  let hx = waterH(p.xz + vec2f(e, 0.0), tm);
+  let hz = waterH(p.xz + vec2f(0.0, e), tm);
+  let n = normalize(vec3f(-(hx - h0) / e * amp, 1.0, -(hz - h0) / e * amp));
+  let r = reflect(rd, n);
+  let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-rd, n), 0.0), 5.0);
+  let refl = sky(p, vec3f(r.x, abs(r.y), r.z), false);
+  let depth = max(depthT - tw, 0.0);
+  let absorb = exp(-depth * vec3f(0.45, 0.12, 0.08));
+  let deep = vec3f(0.01, 0.035, 0.04) * (skyBase(vec3f(0.0, 1.0, 0.0)) + sunColor() * 0.2);
+  let refr = mix(deep, under, absorb);
+  var col = mix(refr, refl, fres);
+  let hv = normalize(u.sun.xyz - rd);
+  col += sunColor() * pow(max(dot(n, hv), 0.0), 400.0) * 4.0;
+  return col;
+}
+
+fn aces(x: vec3f) -> vec3f {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+}
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+  gZero = select(0, 1, u.params.x < 0.0);
+  let res = u.res.xy;
+  let ndc = vec2f(fc.x / res.x * 2.0 - 1.0, 1.0 - fc.y / res.y * 2.0);
+  let rd = fixDir(normalize(u.camFwd.xyz + u.camRight.xyz * ndc.x * u.res.z * u.res.w + u.camUp.xyz * ndc.y * u.res.z));
+  let ro = u.camPos.xyz;
+
+  var tMax = 1e7;
+  if (rd.y > 0.0) { tMax = max((u.params.w - ro.y) / rd.y, 0.0); }
+  gSteps = 0;
+  let h = trace(ro, rd, 0.0, tMax, 0);
+
+  var col: vec3f;
+  var tHit = 1e9;
+  if (h.ok) { tHit = h.t; col = shade(ro, rd, h); }
+  else { col = sky(ro, rd, true); }
+
+  let wl = u.params.z;
+  if (rd.y < 0.0 && ro.y > wl) {
+    let tw = (wl - ro.y) / rd.y;
+    if (tw < tHit) {
+      var under = col;
+      if (!h.ok) { under = vec3f(0.0); }
+      col = shadeWater(ro, rd, tw, under, select(tw + 50.0, tHit, h.ok));
+      tHit = tw;
+    }
+  }
+  if (tHit < 1e8) { col = applyFog(col, ro, rd, tHit); }
+
+  var outc = pow(aces(col * 0.9), vec3f(1.0 / 2.2));
+  outc += (u2f(hash2i(vec2i(fc.xy))) - 0.5) / 255.0;
+  return vec4f(outc, 1.0);
+}
+`;
