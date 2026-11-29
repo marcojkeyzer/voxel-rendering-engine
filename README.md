@@ -10,6 +10,22 @@ npm run dev          # open the printed URL in Chrome/Edge (needs WebGPU)
 npm run validate     # headless: compiles the shaders and writes PNG snapshots to ./snapshots
 ```
 
+### Linux (Wayland / Bazzite)
+
+Chrome's Wayland backend can't use Vulkan, so WebGPU gets no adapter. Launch Chrome on X11 (XWayland) with the flags below.
+
+Flatpak Chrome:
+```
+flatpak run com.google.Chrome --ozone-platform=x11 --ignore-gpu-blocklist --enable-unsafe-webgpu --use-angle=vulkan --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan http://localhost:5173
+```
+
+Native Chrome:
+```
+google-chrome-stable --ozone-platform=x11 --ignore-gpu-blocklist --enable-unsafe-webgpu --use-angle=vulkan --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan http://localhost:5173
+```
+
+Fully quit Chrome before relaunching. Check `chrome://gpu` shows Vulkan and WebGPU as enabled. Before you launch, make sure no broken Vulkan layers are loaded (`vulkaninfo --summary` should print no loader errors).
+
 Controls: click to capture the mouse · WASD · Shift sprint · Space jump (walk) / up (fly) · C down · F toggles fly/walk · mouse wheel sets fly speed · `[` `]` time of day · `-` `=` render resolution.
 
 ## Architecture

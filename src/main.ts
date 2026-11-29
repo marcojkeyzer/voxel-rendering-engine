@@ -5,11 +5,36 @@ const canvas = document.getElementById('gfx') as HTMLCanvasElement;
 const hud = document.getElementById('hud') as HTMLDivElement;
 const overlay = document.getElementById('overlay') as HTMLDivElement;
 
+/** Shows a friendly message in the overlay when WebGPU can't run here. */
+function showUnsupported(reason: string) {
+  canvas.style.display = 'none';
+  hud.style.display = 'none';
+  overlay.style.cursor = 'default';
+  overlay.innerHTML =
+    '<div style="max-width:560px;padding:24px;line-height:1.5">' +
+    '<h2 style="margin:0 0 12px;font-size:22px">This scene needs WebGPU</h2>' +
+    '<p style="margin:0 0 12px">Your browser can\'t start the GPU renderer right now.</p>' +
+    '<p style="margin:0 0 12px;font-size:14px;opacity:.85">Try the latest Chrome, Edge, or Safari, or enable WebGPU in your browser settings. ' +
+    'Hardware acceleration must also be turned on.</p>' +
+    '<small style="opacity:.6">Details: ' + reason.replace(/[<&>]/g, '') + '</small></div>';
+  overlay.classList.remove('hidden');
+}
+
 async function main() {
-  if (!navigator.gpu) throw new Error('WebGPU is not available in this browser. Use a recent Chrome or Edge.');
+  if (!navigator.gpu) {
+    showUnsupported('navigator.gpu is missing');
+    return;
+  }
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) throw new Error('No WebGPU adapter found.');
-  const device = await adapter.requestDevice();
+  if (!adapter) {
+    showUnsupported('no WebGPU adapter (GPU blocked or unsupported)');
+    return;
+  }
+  const device = await adapter.requestDevice().catch((e) => {
+    showUnsupported('device request failed: ' + (e?.message ?? e));
+    return null;
+  });
+  if (!device) return;
   device.lost.then((i) => { overlay.textContent = 'GPU device lost: ' + i.message; overlay.classList.remove('hidden'); });
   const ctx = canvas.getContext('webgpu') as GPUCanvasContext;
   const format = navigator.gpu.getPreferredCanvasFormat();
@@ -117,6 +142,5 @@ async function main() {
 
 main().catch((e) => {
   console.error(e);
-  overlay.textContent = String(e?.message ?? e);
-  overlay.classList.remove('hidden');
+  showUnsupported(String(e?.message ?? e));
 });
