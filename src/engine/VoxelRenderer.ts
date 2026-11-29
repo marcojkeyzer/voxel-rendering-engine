@@ -1,4 +1,4 @@
-import { CLIP, BRICKS, MAX_LEVELS, QUERY_POINTS } from './constants.ts';
+import { CLIP, BRICKS, BRICK, MAX_LEVELS, QUERY_POINTS, LOD_MIN, LOD_STEP } from './constants.ts';
 import type { VoxelScene } from './Scene.ts';
 import { genWGSL, brickWGSL, queryWGSL } from './shaders/generate.ts';
 import { renderWGSL } from './shaders/render.ts';
@@ -32,7 +32,9 @@ export class VoxelRenderer {
   private brickTex: GPUTexture;
   private jobBuf: GPUBuffer;
   private uBuf: GPUBuffer;
-  private uData = new ArrayBuffer(112 + 16 * MAX_LEVELS);
+  private uData = new ArrayBuffer(128 + 32 * MAX_LEVELS);
+  private baseVoxel: number;  // finest voxel size (m), runtime-adjustable
+  private lodN = CLIP;        // clipmap box size in voxels, runtime-adjustable
   private genPipe!: GPUComputePipeline;
   private brickPipe!: GPUComputePipeline;
   private renderPipe!: GPURenderPipeline;
@@ -54,6 +56,7 @@ export class VoxelRenderer {
     this.levels = Math.min(scene.levels, MAX_LEVELS);
     this.origins = Array.from({ length: this.levels }, () => [0, 0, 0]);
     this.ready = new Array(this.levels).fill(false);
+    this.baseVoxel = scene.baseVoxelSize;
     this.voxTex = device.createTexture({
       size: [CLIP, CLIP, CLIP * this.levels], dimension: '3d', format: 'r32uint', usage: TEX,
     });
@@ -139,21 +142,39 @@ export class VoxelRenderer {
     if (err) throw new Error('Pipeline setup failed: ' + err.message);
   }
 
-  voxelSize(level: number): number { return this.scene.baseVoxelSize * 2 ** level; }
+  voxelSize(level: number): number { return this.baseVoxel * 2 ** level; }
   get readyLevels(): number { return this.ready.filter(Boolean).length; }
+  get baseVoxelSize(): number { return this.baseVoxel; }
+  get lodSize(): number { return this.lodN; }
+  /** Approximate radius (m) at which the coarsest level ends. */
+  get viewDistance(): number { return this.voxelSize(this.levels - 1) * this.lodN / 2; }
+
+  /**
+   * Changes the finest voxel size and/or the clipmap box size (LOD distance) at runtime.
+   * Every level is regenerated on the next frame (in one frame, no pipeline rebuild).
+   */
+  configure(opts: { baseVoxelSize?: number; lodSize?: number }): void {
+    if (opts.baseVoxelSize !== undefined) this.baseVoxel = opts.baseVoxelSize;
+    if (opts.lodSize !== undefined) {
+      const n = Math.round(opts.lodSize / LOD_STEP) * LOD_STEP;
+      this.lodN = Math.min(CLIP, Math.max(LOD_MIN, n));
+    }
+    this.ready.fill(false);
+  }
 
   /** Recenters every clipmap level on the camera and returns the regions that need regenerating. */
   private planJobs(cam: number[], initBudget: number): Job[] {
     const jobs: Job[] = [];
     for (let L = 0; L < this.levels; L++) {
       const vs = this.voxelSize(L);
-      const want = [0, 1, 2].map((i) => Math.floor(cam[i] / vs / 8) * 8 - CLIP / 2);
+      const N = this.lodN;
+      const want = [0, 1, 2].map((i) => Math.floor(cam[i] / vs / 8) * 8 - N / 2);
       const cur = this.origins[L];
       if (!this.ready[L]) {
         this.origins[L] = want;
         if (initBudget > 0 && jobs.length < MAX_JOBS) {
           initBudget--;
-          jobs.push({ level: L, min: want, size: [CLIP, CLIP, CLIP] });
+          jobs.push({ level: L, min: want, size: [N, N, N] });
           this.ready[L] = true;
         }
         continue;
@@ -161,14 +182,14 @@ export class VoxelRenderer {
       const dlt = want.map((w, i) => w - cur[i]);
       if (dlt.every((x) => x === 0)) continue;
       if (jobs.length + 3 > MAX_JOBS) continue; // defer to next frame
-      if (dlt.some((x) => Math.abs(x) >= CLIP)) {
-        jobs.push({ level: L, min: want, size: [CLIP, CLIP, CLIP] });
+      if (dlt.some((x) => Math.abs(x) >= N)) {
+        jobs.push({ level: L, min: want, size: [N, N, N] });
       } else {
         for (let a = 0; a < 3; a++) {
           if (dlt[a] === 0) continue;
           const min = [...want];
-          const size = [CLIP, CLIP, CLIP];
-          if (dlt[a] > 0) { min[a] = cur[a] + CLIP; size[a] = dlt[a]; } else { min[a] = want[a]; size[a] = -dlt[a]; }
+          const size = [N, N, N];
+          if (dlt[a] > 0) { min[a] = cur[a] + N; size[a] = dlt[a]; } else { min[a] = want[a]; size[a] = -dlt[a]; }
           jobs.push({ level: L, min, size });
         }
       }
@@ -180,14 +201,15 @@ export class VoxelRenderer {
   /** Encodes clipmap streaming + the final image. */
   encodeFrame(enc: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
     cam: CameraState, time: number, sunDir: number[], initBudget = 1): void {
-    const jobs = this.planJobs(cam.pos, initBudget);
+    // Any level not yet generated (startup or after configure()) is filled in this frame.
+    const jobs = this.planJobs(cam.pos, this.ready.every(Boolean) ? initBudget : this.levels);
     this.lastJobs = jobs.length;
     if (jobs.length) {
       const buf = new ArrayBuffer(jobs.length * JOB_STRIDE);
       jobs.forEach((j, k) => {
         const iv = new Int32Array(buf, k * JOB_STRIDE, 8);
         iv.set([j.min[0], j.min[1], j.min[2], j.level, j.size[0], j.size[1], j.size[2], 0]);
-        new Float32Array(buf, k * JOB_STRIDE + 32, 4).set([this.voxelSize(j.level), time, 0, 0]);
+        new Float32Array(buf, k * JOB_STRIDE + 32, 4).set([this.voxelSize(j.level), time, this.lodN, 0]);
       });
       this.device.queue.writeBuffer(this.jobBuf, 0, buf);
       const gp = enc.beginComputePass();
@@ -211,8 +233,14 @@ export class VoxelRenderer {
     f.set([...cam.pos, 0, ...cam.forward, 0, ...cam.right, 0, ...cam.up, 0], 0);
     f.set([width, height, Math.tan(cam.fovY / 2), width / height], 16);
     f.set([sunDir[0], sunDir[1], sunDir[2], time], 20);
-    f.set([this.scene.baseVoxelSize, this.levels, this.scene.waterLevel ?? -1e9, this.scene.maxY], 24);
-    for (let L = 0; L < this.levels; L++) iv.set([...this.origins[L], 0], 28 + L * 4);
+    f.set([this.baseVoxel, this.levels, this.scene.waterLevel ?? -1e9, this.scene.maxY], 24);
+    iv.set([this.lodN, this.lodN / BRICK, 0, 0], 28);
+    const N = this.lodN;
+    for (let L = 0; L < this.levels; L++) {
+      const o = this.origins[L];
+      iv.set([...o, 0], 32 + L * 4);
+      iv.set([...o.map((x) => ((x % N) + N) % N), 0], 32 + MAX_LEVELS * 4 + L * 4);
+    }
     this.device.queue.writeBuffer(this.uBuf, 0, this.uData);
 
     const rp = enc.beginRenderPass({ colorAttachments: [{

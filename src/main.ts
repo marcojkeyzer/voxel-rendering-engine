@@ -1,14 +1,16 @@
 import { VoxelRenderer, cameraBasis, sunDirection } from './engine/VoxelRenderer.ts';
 import { scenes } from './scenes/index.ts';
+import { CLIP, LOD_MIN, LOD_STEP } from './engine/constants.ts';
 
 const canvas = document.getElementById('gfx') as HTMLCanvasElement;
-const hud = document.getElementById('hud') as HTMLDivElement;
+const settings = document.getElementById('settings') as HTMLDivElement;
 const overlay = document.getElementById('overlay') as HTMLDivElement;
+const HINT = 'Click to explore<br><small>WASD move · mouse look · Shift sprint · Space jump/up · C down<br>F fly/walk · [ ] time of day · - = resolution · TAB settings</small>';
 
 /** Shows a friendly message in the overlay when WebGPU can't run here. */
 function showUnsupported(reason: string) {
   canvas.style.display = 'none';
-  hud.style.display = 'none';
+  settings.style.display = 'none';
   overlay.style.cursor = 'default';
   overlay.innerHTML =
     '<div style="max-width:560px;padding:24px;line-height:1.5">' +
@@ -19,6 +21,14 @@ function showUnsupported(reason: string) {
     '<small style="opacity:.6">Details: ' + reason.replace(/[<&>]/g, '') + '</small></div>';
   overlay.classList.remove('hidden');
 }
+
+// Log-scale slider mappings (slider position 0..100)
+const VOX_MIN = 0.025, VOX_MAX = 0.4;   // finest voxel size, metres
+const FLY_MIN = 2, FLY_MAX = 2000;      // fly speed, m/s
+const voxToSlider = (v: number) => Math.round((100 * Math.log(v / VOX_MIN)) / Math.log(VOX_MAX / VOX_MIN));
+const sliderToVox = (i: number) => VOX_MIN * (VOX_MAX / VOX_MIN) ** (i / 100);
+const flyToSlider = (v: number) => Math.round((100 * Math.log(v / FLY_MIN)) / Math.log(FLY_MAX / FLY_MIN));
+const sliderToFly = (i: number) => FLY_MIN * (FLY_MAX / FLY_MIN) ** (i / 100);
 
 async function main() {
   if (!navigator.gpu) {
@@ -60,8 +70,67 @@ async function main() {
 
   let yaw = 0.6, pitch = -0.05, fly = false, vy = 0, ground = hs[si];
   let flySpeed = 40, scale = 1, sunEl = scene.sun.elevation, sunAz = scene.sun.azimuth;
+  let settingsOpen = false;
   const keys = new Set<string>();
+
+  // --- settings panel (TAB). Every control is a slider; `read` returns the slider position.
+  settings.innerHTML = '<div class="title">Settings <span>TAB to close</span></div><pre id="stats"></pre><div id="controls"></div>';
+  const stats = settings.querySelector('#stats') as HTMLPreElement;
+  const controls = settings.querySelector('#controls') as HTMLDivElement;
+  const syncers: (() => void)[] = [];
+  const slider = (label: string, min: number, max: number, step: number,
+    read: () => number, write: (v: number) => void, fmt: (v: number) => string) => {
+    const row = document.createElement('label');
+    row.className = 'row';
+    const name = document.createElement('span');
+    name.textContent = label;
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.min = String(min); input.max = String(max); input.step = String(step);
+    const out = document.createElement('span');
+    out.className = 'val';
+    input.addEventListener('input', () => { write(+input.value); out.textContent = fmt(+input.value); });
+    row.append(name, input, out);
+    controls.append(row);
+    // keeps the slider in step with keyboard/wheel changes; skipped while the user drags it
+    syncers.push(() => {
+      if (document.activeElement !== input) input.value = String(read());
+      out.textContent = fmt(+input.value);
+    });
+  };
+  slider('Time of day', 0, 360, 0.5,
+    () => ((sunEl * 180) / Math.PI) % 360,
+    (v) => { sunEl = (v * Math.PI) / 180; },
+    (v) => `${v.toFixed(0)}°`);
+  slider('Min voxel size', 0, 100, 1,
+    () => voxToSlider(r.baseVoxelSize),
+    (v) => r.configure({ baseVoxelSize: sliderToVox(v) }),
+    (v) => `${sliderToVox(v).toFixed(3)} m`);
+  slider('LOD distance', LOD_MIN, CLIP, LOD_STEP,
+    () => r.lodSize,
+    (v) => r.configure({ lodSize: v }),
+    (v) => `${v} vox`);
+  slider('Fly speed', 0, 100, 1,
+    () => flyToSlider(flySpeed),
+    (v) => { flySpeed = sliderToFly(v); },
+    (v) => `${sliderToFly(v).toFixed(0)} m/s`);
+  slider('Resolution', 35, 150, 5,
+    () => scale * 100,
+    (v) => { scale = v / 100; },
+    (v) => `${v}%`);
+
+  const setSettings = (open: boolean) => {
+    settingsOpen = open;
+    settings.style.display = open ? 'block' : 'none';
+    keys.clear();
+    if (open && document.pointerLockElement) document.exitPointerLock();
+    overlay.classList.toggle('hidden', open || document.pointerLockElement === canvas);
+  };
+  settings.style.display = 'none';
+
   addEventListener('keydown', (e) => {
+    if (e.code === 'Tab') { e.preventDefault(); setSettings(!settingsOpen); return; }
+    if (settingsOpen) return;
     keys.add(e.code);
     if (e.code === 'KeyF') { fly = !fly; vy = 0; }
     if (e.code === 'Minus') scale = Math.max(0.35, scale - 0.1);
@@ -69,12 +138,15 @@ async function main() {
   });
   addEventListener('keyup', (e) => keys.delete(e.code));
   addEventListener('blur', () => keys.clear());
-  addEventListener('wheel', (e) => { flySpeed = Math.min(2000, Math.max(2, flySpeed * (e.deltaY < 0 ? 1.2 : 1 / 1.2))); });
-  canvas.addEventListener('click', () => canvas.requestPointerLock());
+  addEventListener('wheel', (e) => {
+    if (settingsOpen) return;
+    flySpeed = Math.min(FLY_MAX, Math.max(FLY_MIN, flySpeed * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
+  });
+  canvas.addEventListener('click', () => { if (!settingsOpen) canvas.requestPointerLock(); });
   overlay.addEventListener('click', () => canvas.requestPointerLock());
   document.addEventListener('pointerlockchange', () => {
-    overlay.classList.toggle('hidden', document.pointerLockElement === canvas);
-    overlay.innerHTML = 'Click to explore<br><small>WASD move · mouse look · Shift sprint · Space jump/up · C down<br>F fly/walk · wheel fly speed · [ ] time of day · - = resolution</small>';
+    overlay.classList.toggle('hidden', settingsOpen || document.pointerLockElement === canvas);
+    overlay.innerHTML = HINT;
   });
   addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return;
@@ -131,15 +203,17 @@ async function main() {
     r.encodeFrame(enc, ctx.getCurrentTexture().createView(), w, h, cam, (now - t0) / 1000, sunDirection(sunEl, sunAz), 1);
     device.queue.submit([enc.finish()]);
 
-    const far = r.voxelSize(r.levels - 1) * 64;
-    hud.textContent =
-      `${scene.name}\n${fps.toFixed(0)} fps  ${frameMs.toFixed(1)} ms  ${w}x${h}\n` +
-      `pos ${pos.map((v) => v.toFixed(1)).join(', ')}  ground ${ground.toFixed(1)}\n` +
-      `${fly ? `fly ${flySpeed.toFixed(0)} m/s` : 'walk'}  levels ${r.readyLevels}/${r.levels}  view ≈ ${(far / 1000).toFixed(1)} km\n` +
-      `streaming jobs ${r.lastJobs}`;
+    if (settingsOpen) {
+      stats.textContent =
+        `${scene.name}\n${fps.toFixed(0)} fps  ${frameMs.toFixed(1)} ms  ${w}x${h}\n` +
+        `pos ${pos.map((v) => v.toFixed(1)).join(', ')}  ground ${ground.toFixed(1)}\n` +
+        `${fly ? 'fly' : 'walk'}  levels ${r.readyLevels}/${r.levels}  view ≈ ${(r.viewDistance / 1000).toFixed(1)} km\n` +
+        `streaming jobs ${r.lastJobs}`;
+      syncers.forEach((s) => s());
+    }
     requestAnimationFrame(frame);
   };
-  overlay.innerHTML = 'Click to explore<br><small>WASD move · mouse look · Shift sprint · Space jump/up · C down<br>F fly/walk · wheel fly speed · [ ] time of day · - = resolution</small>';
+  overlay.innerHTML = HINT;
   requestAnimationFrame(frame);
 }
 

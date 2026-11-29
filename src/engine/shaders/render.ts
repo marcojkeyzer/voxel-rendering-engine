@@ -4,10 +4,8 @@ import { noiseWGSL } from './noise.ts';
 // Scene-agnostic renderer: hierarchical DDA through nested clipmap levels
 // (fine near the camera, doubling each level), shadows, AO, sky, water, fog.
 export const renderWGSL = noiseWGSL + /* wgsl */ `
-const S: i32 = ${CLIP};
-const SM: i32 = ${CLIP - 1};
-const NB: i32 = ${BRICKS};
-const BM: i32 = ${BRICKS - 1};
+const CL: i32 = ${CLIP};    // texel slot stride per level (texture layout, fixed)
+const BL: i32 = ${BRICKS};  // brick slot stride per level (texture layout, fixed)
 const BS: f32 = ${BRICK}.0;
 const MAX_STEPS: i32 = 900;
 const SHADOW_STEPS: i32 = 512;
@@ -21,7 +19,9 @@ struct U {
   res: vec4f,     // width, height, tanHalfFov, aspect
   sun: vec4f,     // dir.xyz, time
   params: vec4f,  // baseVoxelSize, numLevels, waterLevel, maxY
+  lod: vec4i,     // box size in voxels (N), bricks per box (N/8), 0, 0
   origins: array<vec4i, ${MAX_LEVELS}>,
+  omod: array<vec4i, ${MAX_LEVELS}>,   // origin mod N per level (wrap without division)
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var vox: texture_3d<u32>;
@@ -32,17 +32,34 @@ var<private> gSteps: i32;
 var<private> gLimit: i32;   // step budget for the ray currently being traced
 
 fn vsOf(L: i32) -> f32 { return u.params.x * exp2(f32(L)); }
-fn voxAt(L: i32, v: vec3i) -> u32 {
-  let c = v & vec3i(SM);
-  return textureLoad(vox, vec3i(c.x, c.y, c.z + L * S), 0).r;
-}
-fn brickAt(L: i32, b: vec3i) -> bool {
-  let c = b & vec3i(BM);
-  return textureLoad(bricks, vec3i(c.x, c.y, c.z + L * NB), 0).r != 0u;
-}
 fn inLevel(L: i32, v: vec3i) -> bool {
   let d = v - u.origins[L].xyz;
-  return all(d >= vec3i(0)) && all(d < vec3i(S));
+  return all(d >= vec3i(0)) && all(d < vec3i(u.lod.x));
+}
+// Toroidal texel index of a voxel inside the level's N-box. Equals (v mod N) without a division:
+// (v - origin) is in [0, N) and origin mod N is precomputed, so one conditional subtract wraps it.
+fn texVox(L: i32, v: vec3i) -> vec3i {
+  let n = vec3i(u.lod.x);
+  let c = v - u.origins[L].xyz + u.omod[L].xyz;
+  return select(c, c - n, c >= n);
+}
+fn texBrick(L: i32, b: vec3i) -> vec3i {
+  let n = vec3i(u.lod.y);
+  // origins are multiples of BRICK, so >> 3 (arithmetic) equals / BRICK
+  let c = b - (u.origins[L].xyz >> vec3u(3u)) + (u.omod[L].xyz >> vec3u(3u));
+  return select(c, c - n, c >= n);
+}
+// Callers must check inLevel() for hits (see marchVoxels); out-of-box cells may alias.
+fn voxAt(L: i32, v: vec3i) -> u32 {
+  let c = texVox(L, v);
+  return textureLoad(vox, vec3i(c.x, c.y, c.z + L * CL), 0).r;
+}
+fn brickAt(L: i32, b: vec3i) -> bool {
+  let nb = vec3i(u.lod.y);
+  let d = b - (u.origins[L].xyz >> vec3u(3u));
+  if (!(all(d >= vec3i(0)) && all(d < nb))) { return false; }
+  let c = texBrick(L, b);
+  return textureLoad(bricks, vec3i(c.x, c.y, c.z + L * BL), 0).r != 0u;
 }
 fn occ(L: i32, v: vec3i) -> f32 {
   if (!inLevel(L, v)) { return 0.0; }
@@ -108,7 +125,7 @@ fn trace(ro: vec3f, rd: vec3f, tMin: f32, tMax: f32, L0: i32) -> Hit {
     let vs = vsOf(L);
     let o = vec3f(u.origins[L].xyz);
     let ta = (o * vs - ro) * invd;
-    let tb = ((o + f32(S)) * vs - ro) * invd;
+    let tb = ((o + f32(u.lod.x)) * vs - ro) * invd;
     let tn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
     let tf = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
     let a = max(t, tn);

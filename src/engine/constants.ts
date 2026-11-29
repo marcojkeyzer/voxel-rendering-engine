@@ -13,3 +13,7 @@ export const MAT = {
 
 /** Max points per GPU height query. */
 export const QUERY_POINTS = 64;
+
+/** Runtime-adjustable clipmap box size (voxels per level edge). Multiples of BRICK, up to CLIP. */
+export const LOD_MIN = 64;
+export const LOD_STEP = BRICK;

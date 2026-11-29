@@ -16,6 +16,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (g.x >= job.sz.x || g.y >= job.sz.z) { return; }
   let L = job.mn.w;
   let vs = job.f.x;
+  let N = vec3i(i32(job.f.z));  // runtime box size
   let vx = job.mn.x + g.x;
   let vz = job.mn.z + g.y;
   let xz = (vec2f(f32(vx), f32(vz)) + 0.5) * vs;
@@ -24,7 +25,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let vi = vec3i(vx, job.mn.y + iy, vz);
     let p = (vec3f(vi) + 0.5) * vs;
     let v = scene_voxel(&col, p, vs, vi);
-    let c = vi & vec3i(${CLIP - 1});
+    let c = ((vi % N) + N) % N;
     textureStore(voxOut, vec3i(c.x, c.y, c.z + L * ${CLIP}), vec4u(v, 0u, 0u, 0u));
   }
 }
@@ -44,14 +45,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let g = vec3i(gid);
   if (any(g >= nb)) { return; }
   let L = job.mn.w;
+  let NBox = vec3i(i32(job.f.z) / ${BRICK});  // bricks per box
+  let N = vec3i(i32(job.f.z));
   let b = job.mn.xyz / ${BRICK} + g;
   var occ = 0u;
   for (var i = 0; i < ${BRICK * BRICK * BRICK}; i++) {
     let v = b * ${BRICK} + vec3i(i & 7, (i >> 3) & 7, i >> 6);
-    let c = v & vec3i(${CLIP - 1});
+    let c = ((v % N) + N) % N;
     if ((textureLoad(vox, vec3i(c.x, c.y, c.z + L * ${CLIP}), 0).r >> 24u) != 0u) { occ = 1u; break; }
   }
-  let bc = b & vec3i(${BRICKS - 1});
+  let bc = ((b % NBox) + NBox) % NBox;
   textureStore(bout, vec3i(bc.x, bc.y, bc.z + L * ${BRICKS}), vec4u(occ, 0u, 0u, 0u));
 }
 `;
