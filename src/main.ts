@@ -40,7 +40,8 @@ async function main() {
     showUnsupported('no WebGPU adapter (GPU blocked or unsupported)');
     return;
   }
-  const device = await adapter.requestDevice().catch((e) => {
+  // voxel textures are ~512 MB each; their upload staging buffers need the higher maxBufferSize
+  const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize } }).catch((e) => {
     showUnsupported('device request failed: ' + (e?.message ?? e));
     return null;
   });

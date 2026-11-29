@@ -323,7 +323,7 @@ export const forestScene: VoxelScene = {
   name: 'Wildwood — open world forest',
   wgsl,
   baseVoxelSize: 0.1,
-  levels: 12,     // 0.1m → 204.8m voxels; ~13 km radius
+  levels: 16,     // 0.1m → 3276.8m voxels; ~210 km radius (max: 2048 texels deep / 128)
   maxY: 900,
   waterLevel: WATER,
   spawn: [0, 0],

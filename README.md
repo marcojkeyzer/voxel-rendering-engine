@@ -38,7 +38,7 @@ Controls: click to capture the mouse · WASD · Shift sprint · Space jump (walk
 | Scene contract | `src/engine/Scene.ts` |
 | Open-world forest scene | `src/scenes/forest/forestScene.ts` |
 
-- **Clipmap:** 12 nested levels of 128³ voxels each. Voxels are 0.1 m in the finest level and double each level, out to 204.8 m. View distance is about 13 km. GPU memory is about 100 MB in total.
+- **Clipmap:** 16 nested levels, each a box of up to 256³ voxels (the LOD slider sets the box size, default 128). Levels are stored in two 3D textures of 8 levels each. Voxels are 0.1 m in the finest level and double each level, out to 3276.8 m. View distance is about 210 km. GPU memory is about 1 GB for the voxel textures (fixed at the 256³ maximum, so it is allocated even at the default size).
 - **Toroidal streaming:** as the camera moves, only the slabs that changed are regenerated on the GPU. The world is procedural, so nothing is stored on disk.
 - **Hierarchical DDA:** the ray-marcher first skips through 8³ brick occupancy, then steps voxel by voxel inside occupied bricks, moving outward one level at a time.
 - **Prefiltered LOD:** coarse levels sample the world at their own resolution. Far away, individual trees are replaced by a statistical forest canopy.

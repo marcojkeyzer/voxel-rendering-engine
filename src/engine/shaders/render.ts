@@ -1,10 +1,11 @@
-import { CLIP, BRICK, BRICKS, MAX_LEVELS } from '../constants.ts';
+import { CLIP, BRICK, BRICKS, MAX_LEVELS, LEVELS_PER_TEX } from '../constants.ts';
 import { noiseWGSL } from './noise.ts';
 
 // Scene-agnostic renderer: hierarchical DDA through nested clipmap levels
 // (fine near the camera, doubling each level), shadows, AO, sky, water, fog.
 export const renderWGSL = noiseWGSL + /* wgsl */ `
 const CL: i32 = ${CLIP};    // texel slot stride per level (texture layout, fixed)
+const LPT: i32 = ${LEVELS_PER_TEX};  // levels per voxel texture
 const BL: i32 = ${BRICKS};  // brick slot stride per level (texture layout, fixed)
 const BS: f32 = ${BRICK}.0;
 const MAX_STEPS: i32 = 900;
@@ -24,7 +25,8 @@ struct U {
   omod: array<vec4i, ${MAX_LEVELS}>,   // origin mod N per level (wrap without division)
 }
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var vox: texture_3d<u32>;
+@group(0) @binding(1) var vox: texture_3d<u32>;     // levels 0..LPT-1
+@group(0) @binding(3) var voxB: texture_3d<u32>;    // levels LPT..2*LPT-1
 @group(0) @binding(2) var bricks: texture_3d<u32>;
 
 struct Hit { t: f32, vox: u32, level: i32, n: vec3f, ok: bool }
@@ -52,7 +54,9 @@ fn texBrick(L: i32, b: vec3i) -> vec3i {
 // Callers must check inLevel() for hits (see marchVoxels); out-of-box cells may alias.
 fn voxAt(L: i32, v: vec3i) -> u32 {
   let c = texVox(L, v);
-  return textureLoad(vox, vec3i(c.x, c.y, c.z + L * CL), 0).r;
+  let p = vec3i(c.x, c.y, c.z + (L % LPT) * CL);
+  if (L < LPT) { return textureLoad(vox, p, 0).r; }
+  return textureLoad(voxB, p, 0).r;
 }
 fn brickAt(L: i32, b: vec3i) -> bool {
   let nb = vec3i(u.lod.y);
@@ -82,7 +86,7 @@ fn marchVoxels(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32, nIn:
     let v = voxAt(L, cell);
     // inLevel guards against wrapped (toroidal) reads: a cell outside this level's box
     // would otherwise return whatever voxel happens to live at the same texel.
-    if ((v >> 24u) != 0u && inLevel(L, cell)) { h.ok = true; h.t = t; h.vox = v; h.level = L; h.n = n; return h; }
+    if ((v >> 24u) != 0u && inLevel(L, cell) && bandAccept(L, cell)) { h.ok = true; h.t = t; h.vox = v; h.level = L; h.n = n; return h; }
     if (tN.x < tN.y && tN.x < tN.z) { cell.x += st.x; t = tN.x; tN.x += tD.x; n = vec3f(-f32(st.x), 0.0, 0.0); }
     else if (tN.y < tN.z) { cell.y += st.y; t = tN.y; tN.y += tD.y; n = vec3f(0.0, -f32(st.y), 0.0); }
     else { cell.z += st.z; t = tN.z; tN.z += tD.z; n = vec3f(0.0, 0.0, -f32(st.z)); }
@@ -115,29 +119,81 @@ fn marchLevel(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32) -> Hi
   return h;
 }
 
-// Walk outward through the clipmap: each level only covers what the finer one did not.
+// Blend band: the outer quarter of each level's box dithers out, so the next coarser level
+// takes over gradually instead of ending in a hard square.
+const BAND_FRAC: f32 = 0.25;
+
+// Level L owns the shell between spheres of radius R(L-1)*(1-BAND) and R(L), centred on the camera.
+// R(L) = (N/2 - BRICK) * voxelSize: the sphere always lies inside the level's stored box, because
+// the box origin snaps to BRICK voxels (camera offset inside the box is in [N/2, N/2 + BRICK)).
+fn sphereR(L: i32) -> f32 { return (f32(u.lod.x) * 0.5 - BS) * vsOf(L); }
+
+// Blend band: near the outer edge of a level's sphere, voxels are kept with probability falling
+// to 0 at R, so the next coarser level fills in. Keyed to world distance and a world-fixed hash,
+// so the pattern only dissolves as the camera moves, never jumps.
+fn bandAccept(L: i32, cell: vec3i) -> bool {
+  let vs = vsOf(L);
+  let R = sphereR(L);
+  let d = length((vec3f(cell) + 0.5) * vs - u.camPos.xyz);
+  let p = clamp((R - d) / (R * BAND_FRAC), 0.0, 1.0);
+  if (p >= 1.0) { return true; }
+  return u2f(hash3i(cell + vec3i(L * 7919))) < p;
+}
+
+// [t0, t1] of a ray inside the sphere (centre c, radius r); empty if it misses
+fn sphereRange(ro: vec3f, rd: vec3f, c: vec3f, r: f32) -> vec2f {
+  let oc = ro - c;
+  let b = dot(oc, rd);
+  let w = oc - b * rd;          // closest-approach offset: numerically stable form
+  let h = r * r - dot(w, w);
+  if (h < 0.0) { return vec2f(1e30, -1e30); }
+  let s = sqrt(h);
+  return vec2f(-b - s, -b + s);
+}
+
+// [tn, tf] of a ray inside the box [lo, hi] (world units)
+fn slab(lo: vec3f, hi: vec3f, ro: vec3f, invd: vec3f) -> vec2f {
+  let ta = (lo - ro) * invd;
+  let tb = (hi - ro) * invd;
+  let tn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+  let tf = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+  return vec2f(tn, tf);
+}
+
+// Nearest hit over the clipmap. Each level searches its shell (box and sphere intersection),
+// minus the inner core owned by the finer level, and only closer than the best hit so far.
 fn trace(ro: vec3f, rd: vec3f, tMin: f32, tMax: f32, L0: i32) -> Hit {
-  var h: Hit; h.ok = false;
+  var best: Hit;
+  best.ok = false;
+  best.t = tMax;
   let invd = 1.0 / rd;
-  var t = tMin;
   let nL = i32(u.params.y);
+  let cam = u.camPos.xyz;
   for (var L = L0; L < nL; L++) {
     let vs = vsOf(L);
     let o = vec3f(u.origins[L].xyz);
-    let ta = (o * vs - ro) * invd;
-    let tb = ((o + f32(u.lod.x)) * vs - ro) * invd;
-    let tn = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
-    let tf = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
-    let a = max(t, tn);
-    let b = min(tf, tMax);
-    if (b > a) {
-      let r = marchLevel(ro, rd, invd, a, b, L);
-      if (r.ok) { return r; }
+    let n = f32(u.lod.x);
+    let box = slab(o * vs, (o + n) * vs, ro, invd);
+    let sph = sphereRange(ro, rd, cam, sphereR(L));
+    let lo = max(max(tMin, box.x), sph.x);
+    let hi = min(min(box.y, sph.y), best.t);
+    if (hi <= lo) { continue; }
+    // inner core of the finer level (empty for the first level searched)
+    var core = vec2f(1e30, -1e30);
+    if (L > L0) { core = sphereRange(ro, rd, cam, sphereR(L - 1) * (1.0 - BAND_FRAC)); }
+    // shell = [lo, core entry] and [core exit, hi]
+    for (var k = 0; k < 2; k++) {
+      if (L == L0 && k == 1) { break; }
+      var a = lo;
+      var b = hi;
+      if (k == 0) { b = min(hi, core.x); } else { a = max(lo, core.y); }
+      if (b > a) {
+        let r = marchLevel(ro, rd, invd, a, b, L);
+        if (r.ok && r.t < best.t) { best = r; }
+      }
     }
-    t = max(t, tf);
-    if (t >= tMax || gSteps >= gLimit) { break; }
   }
-  return h;
+  return best;
 }
 
 fn fixDir(d: vec3f) -> vec3f {
@@ -216,20 +272,16 @@ fn shade(ro: vec3f, rd: vec3f, h: Hit) -> vec3f {
   let cell = vec3i(floor((p - faceN * 0.5 * vs) / vs));
   let mat = h.vox >> 24u;
 
-  // smooth normal + cavity from the 3x3x3 neighbourhood
-  var g = vec3f(0.0);
-  var cnt = 0.0;
-  for (var dz = -1; dz <= 1; dz++) {
-    for (var dy = -1; dy <= 1; dy++) {
-      for (var dx = -1; dx <= 1; dx++) {
-        let d = vec3i(dx, dy, dz);
-        if (dx == 0 && dy == 0 && dz == 0) { continue; }
-        let o = occ(L, cell + d);
-        g -= vec3f(d) * o * inverseSqrt(f32(dx * dx + dy * dy + dz * dz));
-        cnt += o;
-      }
-    }
-  }
+  // smooth normal + cavity from the 6 face neighbours (was 26 samples; the gradient is the
+  // same direction, and the cavity count is rescaled to the old 26-sample range)
+  let oxp = occ(L, cell + vec3i(1, 0, 0));
+  let oxm = occ(L, cell - vec3i(1, 0, 0));
+  let oyp = occ(L, cell + vec3i(0, 1, 0));
+  let oym = occ(L, cell - vec3i(0, 1, 0));
+  let ozp = occ(L, cell + vec3i(0, 0, 1));
+  let ozm = occ(L, cell - vec3i(0, 0, 1));
+  let g = vec3f(oxm - oxp, oym - oyp, ozm - ozp);
+  let cnt = (oxp + oxm + oyp + oym + ozp + ozm) * (26.0 / 6.0);
   var n = faceN;
   if (length(g) > 0.5) {
     n = normalize(mix(faceN, normalize(g), select(0.7, 0.4, mat == MAT_LEAF)));
@@ -251,8 +303,12 @@ fn shade(ro: vec3f, rd: vec3f, h: Hit) -> vec3f {
   let sunC = sunColor();
 
   // shadow ray (own step budget)
+  // Shadow ray only where it can matter: lit side of a surface, or materials that
+  // transmit/reflect light regardless of the normal (foliage, grass, rock/snow specular).
+  let ndl = dot(n, ld);
+  let needShadow = ndl > 0.0 || mat == MAT_LEAF || mat == MAT_GRASS || mat == MAT_ROCK || mat == MAT_SNOW;
   var shadow = 0.0;
-  if (ld.y > -0.05) {
+  if (ld.y > -0.05 && needShadow) {
     gSteps = 0;
     gLimit = SHADOW_STEPS;
     let sp = p + faceN * vs * 0.51 + n * vs * 0.3;
@@ -263,7 +319,6 @@ fn shade(ro: vec3f, rd: vec3f, h: Hit) -> vec3f {
     shadow = select(select(1.0, 0.5, truncated), 0.0, sh.ok);
   }
 
-  let ndl = dot(n, ld);
   var diff = max(ndl, 0.0);
   if (mat == MAT_LEAF || mat == MAT_GRASS) { diff = max((ndl + 0.45) / 1.45, 0.0); }
   let skyC = skyBase(vec3f(0.0, 1.0, 0.0)) * 0.55 + skyBase(normalize(vec3f(ld.x, 0.3, ld.z))) * 0.25;

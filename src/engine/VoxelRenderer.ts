@@ -1,4 +1,4 @@
-import { CLIP, BRICKS, BRICK, MAX_LEVELS, QUERY_POINTS, LOD_MIN, LOD_STEP } from './constants.ts';
+import { CLIP, BRICKS, BRICK, MAX_LEVELS, QUERY_POINTS, LOD_MIN, LOD_STEP, LOD_DEFAULT, LEVELS_PER_TEX } from './constants.ts';
 import type { VoxelScene } from './Scene.ts';
 import { genWGSL, brickWGSL, queryWGSL } from './shaders/generate.ts';
 import { renderWGSL } from './shaders/render.ts';
@@ -28,19 +28,20 @@ export class VoxelRenderer {
   readonly ready: boolean[];
   lastJobs = 0;
 
-  private voxTex: GPUTexture;
+  private voxTexA: GPUTexture;   // levels 0..LEVELS_PER_TEX-1
+  private voxTexB: GPUTexture;   // the rest (only allocated if the scene needs them)
   private brickTex: GPUTexture;
   private jobBuf: GPUBuffer;
   private uBuf: GPUBuffer;
   private uData = new ArrayBuffer(128 + 32 * MAX_LEVELS);
   private baseVoxel: number;  // finest voxel size (m), runtime-adjustable
-  private lodN = CLIP;        // clipmap box size in voxels, runtime-adjustable
+  private lodN = LOD_DEFAULT; // clipmap box size in voxels, runtime-adjustable
   private genPipe!: GPUComputePipeline;
   private brickPipe!: GPUComputePipeline;
   private renderPipe!: GPURenderPipeline;
   private queryPipe!: GPUComputePipeline;
-  private genBG!: GPUBindGroup;
-  private brickBG!: GPUBindGroup;
+  private genBGs!: [GPUBindGroup, GPUBindGroup];
+  private brickBGs!: [GPUBindGroup, GPUBindGroup];
   private renderBG!: GPUBindGroup;
   private queryBG!: GPUBindGroup;
   private qPts: GPUBuffer;
@@ -57,8 +58,12 @@ export class VoxelRenderer {
     this.origins = Array.from({ length: this.levels }, () => [0, 0, 0]);
     this.ready = new Array(this.levels).fill(false);
     this.baseVoxel = scene.baseVoxelSize;
-    this.voxTex = device.createTexture({
-      size: [CLIP, CLIP, CLIP * this.levels], dimension: '3d', format: 'r32uint', usage: TEX,
+    const voxDepth = (n: number) => CLIP * Math.max(1, Math.min(LEVELS_PER_TEX, n));
+    this.voxTexA = device.createTexture({
+      size: [CLIP, CLIP, voxDepth(this.levels)], dimension: '3d', format: 'r32uint', usage: TEX,
+    });
+    this.voxTexB = device.createTexture({
+      size: [CLIP, CLIP, voxDepth(this.levels - LEVELS_PER_TEX)], dimension: '3d', format: 'r32uint', usage: TEX,
     });
     this.brickTex = device.createTexture({
       size: [BRICKS, BRICKS, BRICKS * this.levels], dimension: '3d', format: 'r32uint', usage: TEX,
@@ -100,6 +105,7 @@ export class VoxelRenderer {
       { binding: 0, visibility: F, buffer: { type: 'uniform' } },
       { binding: 1, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
       { binding: 2, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
+      { binding: 3, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
     ] });
 
     const [genM, brickM, renderM, queryM] = await Promise.all([
@@ -123,17 +129,19 @@ export class VoxelRenderer {
     });
     this.queryPipe = await d.createComputePipelineAsync({ layout: 'auto', compute: { module: queryM, entryPoint: 'main' } });
 
-    const voxView = this.voxTex.createView();
+    const viewA = this.voxTexA.createView();
+    const viewB = this.voxTexB.createView();
     const brickView = this.brickTex.createView();
-    this.genBG = d.createBindGroup({ layout: genBGL, entries: [
-      { binding: 0, resource: voxView }, { binding: 1, resource: { buffer: this.jobBuf, size: 48 } },
-    ] });
-    this.brickBG = d.createBindGroup({ layout: brickBGL, entries: [
-      { binding: 0, resource: voxView }, { binding: 1, resource: brickView },
-      { binding: 2, resource: { buffer: this.jobBuf, size: 48 } },
-    ] });
+    const jobRes = { buffer: this.jobBuf, size: 48 };
+    this.genBGs = [viewA, viewB].map((v) => d.createBindGroup({ layout: genBGL, entries: [
+      { binding: 0, resource: v }, { binding: 1, resource: jobRes },
+    ] })) as [GPUBindGroup, GPUBindGroup];
+    this.brickBGs = [viewA, viewB].map((v) => d.createBindGroup({ layout: brickBGL, entries: [
+      { binding: 0, resource: v }, { binding: 1, resource: brickView }, { binding: 2, resource: jobRes },
+    ] })) as [GPUBindGroup, GPUBindGroup];
     this.renderBG = d.createBindGroup({ layout: renderBGL, entries: [
-      { binding: 0, resource: { buffer: this.uBuf } }, { binding: 1, resource: voxView }, { binding: 2, resource: brickView },
+      { binding: 0, resource: { buffer: this.uBuf } }, { binding: 1, resource: viewA },
+      { binding: 2, resource: brickView }, { binding: 3, resource: viewB },
     ] });
     this.queryBG = d.createBindGroup({ layout: this.queryPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: this.qPts } }, { binding: 1, resource: { buffer: this.qOut } },
@@ -147,7 +155,7 @@ export class VoxelRenderer {
   get baseVoxelSize(): number { return this.baseVoxel; }
   get lodSize(): number { return this.lodN; }
   /** Approximate radius (m) at which the coarsest level ends. */
-  get viewDistance(): number { return this.voxelSize(this.levels - 1) * this.lodN / 2; }
+  get viewDistance(): number { return this.voxelSize(this.levels - 1) * (this.lodN / 2 - BRICK); }
 
   /**
    * Changes the finest voxel size and/or the clipmap box size (LOD distance) at runtime.
@@ -215,14 +223,14 @@ export class VoxelRenderer {
       const gp = enc.beginComputePass();
       gp.setPipeline(this.genPipe);
       jobs.forEach((j, k) => {
-        gp.setBindGroup(0, this.genBG, [k * JOB_STRIDE]);
+        gp.setBindGroup(0, this.genBGs[j.level < LEVELS_PER_TEX ? 0 : 1], [k * JOB_STRIDE]);
         gp.dispatchWorkgroups(Math.ceil(j.size[0] / 8), Math.ceil(j.size[2] / 8), 1);
       });
       gp.end();
       const bp = enc.beginComputePass();
       bp.setPipeline(this.brickPipe);
       jobs.forEach((j, k) => {
-        bp.setBindGroup(0, this.brickBG, [k * JOB_STRIDE]);
+        bp.setBindGroup(0, this.brickBGs[j.level < LEVELS_PER_TEX ? 0 : 1], [k * JOB_STRIDE]);
         bp.dispatchWorkgroups(Math.ceil(j.size[0] / 32), Math.ceil(j.size[1] / 32), Math.ceil(j.size[2] / 32));
       });
       bp.end();

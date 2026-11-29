@@ -1,5 +1,5 @@
 import { noiseWGSL } from './noise.ts';
-import { CLIP, BRICK, BRICKS, QUERY_POINTS } from '../constants.ts';
+import { CLIP, BRICK, BRICKS, QUERY_POINTS, LEVELS_PER_TEX } from '../constants.ts';
 
 // Generator: one thread per voxel column. The scene builds a per-column context once
 // (terrain height, nearby trees/rocks...) and then classifies every voxel in the column.
@@ -26,7 +26,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let p = (vec3f(vi) + 0.5) * vs;
     let v = scene_voxel(&col, p, vs, vi);
     let c = ((vi % N) + N) % N;
-    textureStore(voxOut, vec3i(c.x, c.y, c.z + L * ${CLIP}), vec4u(v, 0u, 0u, 0u));
+    textureStore(voxOut, vec3i(c.x, c.y, c.z + (L % ${LEVELS_PER_TEX}) * ${CLIP}), vec4u(v, 0u, 0u, 0u));
   }
 }
 `;
@@ -52,7 +52,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   for (var i = 0; i < ${BRICK * BRICK * BRICK}; i++) {
     let v = b * ${BRICK} + vec3i(i & 7, (i >> 3) & 7, i >> 6);
     let c = ((v % N) + N) % N;
-    if ((textureLoad(vox, vec3i(c.x, c.y, c.z + L * ${CLIP}), 0).r >> 24u) != 0u) { occ = 1u; break; }
+    if ((textureLoad(vox, vec3i(c.x, c.y, c.z + (L % ${LEVELS_PER_TEX}) * ${CLIP}), 0).r >> 24u) != 0u) { occ = 1u; break; }
   }
   let bc = ((b % NBox) + NBox) % NBox;
   textureStore(bout, vec3i(bc.x, bc.y, bc.z + L * ${BRICKS}), vec4u(occ, 0u, 0u, 0u));

@@ -26,7 +26,8 @@ function png(w: number, h: number, rgba: Uint8Array): Buffer {
 const gpu = create([]);
 const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
 if (!adapter) throw new Error('no adapter');
-const device = await adapter.requestDevice();
+// voxel textures are 512 MB each; the upload staging buffer needs the higher maxBufferSize
+const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize } });
 device.addEventListener?.('uncapturederror', (e: any) => console.error('GPU error:', e.error?.message));
 const scene = scenes[process.argv[2] ?? 'forest'];
 const r = new VoxelRenderer(device, 'rgba8unorm', scene);
