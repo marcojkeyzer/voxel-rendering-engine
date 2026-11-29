@@ -69,8 +69,24 @@ async function main() {
   if (si < 0) si = 0;
   const pos: [number, number, number] = [cand[si][0], hs[si] + 1.7, cand[si][1]];
 
+  // --- saved settings (localStorage), applied before the first frame
+  const STORE = 'voxel-engine-settings-v1';
+  const saved: Record<string, number> = (() => {
+    try { return JSON.parse(localStorage.getItem(STORE) ?? '{}'); } catch { return {}; }
+  })();
+  const persist = () => localStorage.setItem(STORE, JSON.stringify({
+    sunEl, flySpeed, scale, zoomFov, upMode, voxel: r.baseVoxelSize, lod: r.lodSize,
+    px: pos[0], py: pos[1], pz: pos[2], yaw, pitch, fly: fly ? 1 : 0,
+  }));
+  r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod });
+
   let yaw = 0.6, pitch = -0.05, fly = false, vy = 0, ground = hs[si];
-  let flySpeed = 40, scale = 1, sunEl = scene.sun.elevation, sunAz = scene.sun.azimuth;
+  if (saved.px !== undefined) { pos[0] = saved.px; pos[1] = saved.py; pos[2] = saved.pz; }
+  yaw = saved.yaw ?? yaw; pitch = saved.pitch ?? pitch; fly = saved.fly === 1;
+  let flySpeed = saved.flySpeed ?? 40, scale = saved.scale ?? 1;
+  let sunEl = saved.sunEl ?? scene.sun.elevation, sunAz = scene.sun.azimuth;
+  let zoomFov = saved.zoomFov ?? 25, zoomT = 0, zoomHeld = false; // zoomT eases 0 (normal) -> 1 (zoomed)
+  let upMode = saved.upMode ?? 0; // 0 none (render at scale straight to canvas), 1 nearest, 2 linear, 3 sharpen
   let settingsOpen = false;
   const keys = new Set<string>();
 
@@ -120,7 +136,54 @@ async function main() {
     (v) => { scale = v / 100; },
     (v) => `${v}%`);
 
+  const select = (label: string, options: string[], read: () => number, write: (v: number) => void) => {
+    const row = document.createElement('label');
+    row.className = 'row';
+    const name = document.createElement('span');
+    name.textContent = label;
+    const sel = document.createElement('select');
+    options.forEach((o, i) => sel.add(new Option(o, String(i))));
+    sel.addEventListener('change', () => write(+sel.value));
+    row.append(name, sel);
+    controls.append(row);
+    syncers.push(() => { if (document.activeElement !== sel) sel.value = String(read()); });
+  };
+  slider('Zoom FOV', 10, 70, 1,
+    () => zoomFov,
+    (v) => { zoomFov = v; },
+    (v) => `${v.toFixed(0)}°`);
+  select('Upscale', ['None', 'Nearest', 'Linear', 'Sharpen'], () => upMode, (v) => { upMode = v; });
+
+  // --- teleport to the screenshot locations (the elevated ones fly, so they don't fall)
+  type Loc = { pos: number[]; yaw: number; pitch: number; fly: boolean; sunEl?: number; voxel?: number; lod?: number };
+  const teleports: { name: string; at: () => Loc }[] = [
+    { name: 'Ground', at: () => ({ pos: [cand[si][0], hs[si] + 1.7, cand[si][1]], yaw: 0.6, pitch: -0.05, fly: false }) },
+    { name: 'Canopy', at: () => ({ pos: [cand[si][0], hs[si] + 40, cand[si][1]], yaw: 2.0, pitch: -0.15, fly: true }) },
+    { name: 'Aerial', at: () => ({ pos: [cand[si][0], hs[si] + 400, cand[si][1]], yaw: 1.0, pitch: -0.3, fly: true }) },
+    // pond views aim along the sun so the glint sits at the frame centre
+    { name: 'Pond', at: () => ({ pos: [2120, 63.7 + 12, -5380], yaw: sunAz, pitch: -sunEl, fly: true }) },
+    // saved location with its settings (time of day, voxel size, LOD)
+    { name: 'Lake', at: () => ({ pos: [2058.14, 67.68, -5561.75], yaw: 8.4392, pitch: 0.05148, fly: true, sunEl: 0.07392, voxel: 0.1, lod: 256 }) },
+  ];
+  const tpRow = document.createElement('div');
+  tpRow.className = 'teleport';
+  tpRow.innerHTML = '<span>Teleport</span>';
+  for (const t of teleports) {
+    const b = document.createElement('button');
+    b.textContent = t.name;
+    b.addEventListener('click', () => {
+      const l = t.at();
+      pos[0] = l.pos[0]; pos[1] = l.pos[1]; pos[2] = l.pos[2];
+      yaw = l.yaw; pitch = l.pitch; fly = l.fly; vy = 0;
+      if (l.sunEl !== undefined) sunEl = l.sunEl;
+      if (l.voxel !== undefined || l.lod !== undefined) r.configure({ baseVoxelSize: l.voxel, lodSize: l.lod });
+    });
+    tpRow.append(b);
+  }
+  controls.append(tpRow);
+
   const setSettings = (open: boolean) => {
+    if (!open) persist();
     settingsOpen = open;
     settings.style.display = open ? 'block' : 'none';
     keys.clear();
@@ -128,6 +191,8 @@ async function main() {
     overlay.classList.toggle('hidden', open || document.pointerLockElement === canvas);
   };
   settings.style.display = 'none';
+  setInterval(persist, 2000);
+  addEventListener('beforeunload', persist);
 
   addEventListener('keydown', (e) => {
     if (e.code === 'Tab') { e.preventDefault(); setSettings(!settingsOpen); return; }
@@ -138,7 +203,11 @@ async function main() {
     if (e.code === 'Equal') scale = Math.min(1.5, scale + 0.1);
   });
   addEventListener('keyup', (e) => keys.delete(e.code));
-  addEventListener('blur', () => keys.clear());
+  addEventListener('blur', () => { keys.clear(); zoomHeld = false; });
+  // right mouse button: hold to zoom (pointer-locked only, so it doesn't fight the menu)
+  addEventListener('mousedown', (e) => { if (e.button === 2 && document.pointerLockElement === canvas) zoomHeld = true; });
+  addEventListener('mouseup', (e) => { if (e.button === 2) zoomHeld = false; });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   addEventListener('wheel', (e) => {
     if (settingsOpen) return;
     flySpeed = Math.min(FLY_MAX, Math.max(FLY_MIN, flySpeed * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
@@ -151,8 +220,9 @@ async function main() {
   });
   addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return;
-    yaw += e.movementX * 0.0022;
-    pitch = Math.max(-1.55, Math.min(1.55, pitch - e.movementY * 0.0022));
+    const sens = 0.0022 * (1 - 0.65 * zoomT); // slower aim while zoomed
+    yaw += e.movementX * sens;
+    pitch = Math.max(-1.55, Math.min(1.55, pitch - e.movementY * sens));
   });
 
   let last = performance.now(), t0 = last, fpsAcc = 0, fpsN = 0, fps = 0, frameMs = 0;
@@ -196,12 +266,27 @@ async function main() {
     r.queryHeights([[pos[0], pos[2]]]).then((h) => { if (h) ground = h[0]; });
 
     // --- render
-    const dpr = Math.min(devicePixelRatio, 2) * scale;
-    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr)), h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    const cam = cameraBasis(pos, yaw, pitch, (70 * Math.PI) / 180);
+    // internal render size = display size x Resolution scale
+    const dpr = Math.min(devicePixelRatio, 2);
+    const fullW = Math.max(1, Math.floor(canvas.clientWidth * dpr)), fullH = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    const w = Math.max(1, Math.floor(fullW * scale)), h = Math.max(1, Math.floor(fullH * scale));
+    // None: render straight to a canvas of the internal size (the browser scales it up).
+    // Otherwise: render offscreen at that size, then upscale to the full canvas with the chosen filter.
+    const direct = upMode === 0;
+    const cw = direct ? w : fullW, ch = direct ? h : fullH;
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    zoomT += ((zoomHeld ? 1 : 0) - zoomT) * (1 - Math.exp(-dt * 12));
+    const fovDeg = 70 + (zoomFov - 70) * zoomT;
+    const cam = cameraBasis(pos, yaw, pitch, (fovDeg * Math.PI) / 180);
     const enc = device.createCommandEncoder();
-    r.encodeFrame(enc, ctx.getCurrentTexture().createView(), w, h, cam, (now - t0) / 1000, sunDirection(sunEl, sunAz), 1);
+    const canvasView = ctx.getCurrentTexture().createView();
+    const sun = sunDirection(sunEl, sunAz);
+    if (direct) {
+      r.encodeFrame(enc, canvasView, w, h, cam, (now - t0) / 1000, sun, 1);
+    } else {
+      r.encodeFrame(enc, r.renderTarget(w, h), w, h, cam, (now - t0) / 1000, sun, 1);
+      r.upscale(enc, canvasView, fullW, fullH, upMode - 1);
+    }
     device.queue.submit([enc.finish()]);
 
     if (settingsOpen) {

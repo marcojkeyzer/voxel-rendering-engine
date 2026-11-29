@@ -2,6 +2,7 @@ import { CLIP, BRICKS, BRICK, MAX_LEVELS, QUERY_POINTS, LOD_MIN, LOD_STEP, LOD_D
 import type { VoxelScene } from './Scene.ts';
 import { genWGSL, brickWGSL, queryWGSL } from './shaders/generate.ts';
 import { renderWGSL } from './shaders/render.ts';
+import { upscaleWGSL } from './shaders/upscale.ts';
 
 export interface CameraState {
   pos: [number, number, number];
@@ -40,6 +41,16 @@ export class VoxelRenderer {
   private brickPipe!: GPUComputePipeline;
   private renderPipe!: GPURenderPipeline;
   private queryPipe!: GPUComputePipeline;
+  private upPipe!: GPURenderPipeline;
+  private upBGL!: GPUBindGroupLayout;
+  private upNear!: GPUSampler;
+  private upLin!: GPUSampler;
+  private upUBuf: GPUBuffer;
+  private rt: GPUTexture | null = null;
+  private rtView!: GPUTextureView;
+  private rtW = 0;
+  private rtH = 0;
+  private upBG!: GPUBindGroup;
   private genBGs!: [GPUBindGroup, GPUBindGroup];
   private brickBGs!: [GPUBindGroup, GPUBindGroup];
   private renderBG!: GPUBindGroup;
@@ -72,6 +83,7 @@ export class VoxelRenderer {
     this.uBuf = device.createBuffer({ size: this.uData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.qPts = device.createBuffer({ size: QUERY_POINTS * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.qOut = device.createBuffer({ size: QUERY_POINTS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.upUBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.qRead = device.createBuffer({ size: QUERY_POINTS * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
   }
 
@@ -108,12 +120,28 @@ export class VoxelRenderer {
       { binding: 3, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
     ] });
 
-    const [genM, brickM, renderM, queryM] = await Promise.all([
+    this.upBGL = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: F, texture: { sampleType: 'float' } },
+      { binding: 1, visibility: F, sampler: { type: 'non-filtering' } },
+      { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+      { binding: 3, visibility: F, buffer: { type: 'uniform' } },
+    ] });
+    this.upNear = d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
+    this.upLin = d.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+    const [genM, brickM, renderM, queryM, upM] = await Promise.all([
       this.module('generate', genWGSL(this.scene.wgsl)),
       this.module('bricks', brickWGSL),
       this.module('render', renderWGSL),
       this.module('query', queryWGSL(this.scene.wgsl)),
+      this.module('upscale', upscaleWGSL),
     ]);
+    this.upPipe = await d.createRenderPipelineAsync({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [this.upBGL] }),
+      vertex: { module: upM, entryPoint: 'vs' },
+      fragment: { module: upM, entryPoint: 'fs', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list' },
+    });
 
     this.genPipe = await d.createComputePipelineAsync({
       layout: d.createPipelineLayout({ bindGroupLayouts: [genBGL] }), compute: { module: genM, entryPoint: 'main' },
@@ -256,6 +284,38 @@ export class VoxelRenderer {
     }] });
     rp.setPipeline(this.renderPipe);
     rp.setBindGroup(0, this.renderBG);
+    rp.draw(3);
+    rp.end();
+  }
+
+  /** Offscreen target for rendering at internal resolution (then call upscale()). */
+  renderTarget(w: number, h: number): GPUTextureView {
+    if (!this.rt || this.rtW !== w || this.rtH !== h) {
+      this.rt?.destroy();
+      this.rt = this.device.createTexture({
+        size: [w, h], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.rtView = this.rt.createView();
+      this.rtW = w; this.rtH = h;
+      this.upBG = this.device.createBindGroup({ layout: this.upBGL, entries: [
+        { binding: 0, resource: this.rtView }, { binding: 1, resource: this.upNear },
+        { binding: 2, resource: this.upLin }, { binding: 3, resource: { buffer: this.upUBuf } },
+      ] });
+    }
+    return this.rtView;
+  }
+
+  /** Scales the target from renderTarget() to dst. mode: 0 nearest, 1 bilinear, 2 sharpened bilinear. */
+  upscale(enc: GPUCommandEncoder, dst: GPUTextureView, dstW: number, dstH: number, mode: number): void {
+    const buf = new ArrayBuffer(32);
+    new Uint32Array(buf, 0, 1)[0] = mode;
+    new Float32Array(buf, 8, 4).set([dstW, dstH, this.rtW, this.rtH]);
+    this.device.queue.writeBuffer(this.upUBuf, 0, buf);
+    const rp = enc.beginRenderPass({ colorAttachments: [{
+      view: dst, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 },
+    }] });
+    rp.setPipeline(this.upPipe);
+    rp.setBindGroup(0, this.upBG);
     rp.draw(3);
     rp.end();
   }

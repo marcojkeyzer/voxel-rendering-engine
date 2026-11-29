@@ -15,6 +15,11 @@
     #settings .row { display: grid; grid-template-columns: 110px 1fr 70px; align-items: center; gap: 6px; margin: 6px 0; }
     #settings input[type=range] { width: 100%; }
     #settings .val { text-align: right; }
+    #settings .teleport { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 8px 0; }
+    #settings .teleport span { width: 110px; }
+    #settings .teleport button { font: inherit; font-size: 11px; color: #eee; background: #222a; border: 1px solid #555;
+      border-radius: 4px; padding: 3px 8px; cursor: pointer; }
+    #settings .teleport button:hover { background: #3a3a3a; }
     #hint { position: fixed; bottom: 8px; left: 10px; color: #fff; font-size: 11px; opacity: .6; pointer-events: none; }
     #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
       color: #fff; font-size: 18px; background: rgba(0,0,0,0.35); cursor: pointer; text-align: center; }
