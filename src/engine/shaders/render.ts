@@ -10,6 +10,7 @@ const NB: i32 = ${BRICKS};
 const BM: i32 = ${BRICKS - 1};
 const BS: f32 = ${BRICK}.0;
 const MAX_STEPS: i32 = 900;
+const SHADOW_STEPS: i32 = 512;
 const MAT_ROCK: u32 = 2u;
 const MAT_LEAF: u32 = 4u;
 const MAT_GRASS: u32 = 5u;
@@ -28,6 +29,7 @@ struct U {
 
 struct Hit { t: f32, vox: u32, level: i32, n: vec3f, ok: bool }
 var<private> gSteps: i32;
+var<private> gLimit: i32;   // step budget for the ray currently being traced
 
 fn vsOf(L: i32) -> f32 { return u.params.x * exp2(f32(L)); }
 fn voxAt(L: i32, v: vec3i) -> u32 {
@@ -58,10 +60,12 @@ fn marchVoxels(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32, nIn:
   var t = t0;
   var n = nIn;
   loop {
-    if (t >= t1 || gSteps >= MAX_STEPS) { break; }
+    if (t >= t1 || gSteps >= gLimit) { break; }
     gSteps += 1;
     let v = voxAt(L, cell);
-    if ((v >> 24u) != 0u) { h.ok = true; h.t = t; h.vox = v; h.level = L; h.n = n; return h; }
+    // inLevel guards against wrapped (toroidal) reads: a cell outside this level's box
+    // would otherwise return whatever voxel happens to live at the same texel.
+    if ((v >> 24u) != 0u && inLevel(L, cell)) { h.ok = true; h.t = t; h.vox = v; h.level = L; h.n = n; return h; }
     if (tN.x < tN.y && tN.x < tN.z) { cell.x += st.x; t = tN.x; tN.x += tD.x; n = vec3f(-f32(st.x), 0.0, 0.0); }
     else if (tN.y < tN.z) { cell.y += st.y; t = tN.y; tN.y += tD.y; n = vec3f(0.0, -f32(st.y), 0.0); }
     else { cell.z += st.z; t = tN.z; tN.z += tD.z; n = vec3f(0.0, 0.0, -f32(st.z)); }
@@ -80,7 +84,7 @@ fn marchLevel(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32) -> Hi
   var t = t0;
   var n = vec3f(0.0);
   loop {
-    if (t >= t1 || gSteps >= MAX_STEPS) { break; }
+    if (t >= t1 || gSteps >= gLimit) { break; }
     gSteps += 1;
     if (brickAt(L, cell)) {
       let te = min(min(tN.x, min(tN.y, tN.z)), t1);
@@ -114,7 +118,7 @@ fn trace(ro: vec3f, rd: vec3f, tMin: f32, tMax: f32, L0: i32) -> Hit {
       if (r.ok) { return r; }
     }
     t = max(t, tf);
-    if (t >= tMax || gSteps >= MAX_STEPS) { break; }
+    if (t >= tMax || gSteps >= gLimit) { break; }
   }
   return h;
 }
@@ -232,11 +236,14 @@ fn shade(ro: vec3f, rd: vec3f, h: Hit) -> vec3f {
   // shadow ray (own step budget)
   var shadow = 0.0;
   if (ld.y > -0.05) {
-    gSteps = MAX_STEPS - 260;
+    gSteps = 0;
+    gLimit = SHADOW_STEPS;
     let sp = p + faceN * vs * 0.51 + n * vs * 0.3;
     let tMax = max((u.params.w - sp.y) / max(ld.y, 0.02), 0.0);
     let sh = trace(sp, fixDir(ld), 0.0, tMax, L);
-    shadow = select(1.0, 0.0, sh.ok);
+    // ran out of steps: unknown occlusion, use half shadow instead of a random lit/dark pixel
+    let truncated = !sh.ok && gSteps >= SHADOW_STEPS;
+    shadow = select(select(1.0, 0.5, truncated), 0.0, sh.ok);
   }
 
   let ndl = dot(n, ld);
@@ -310,6 +317,7 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   var tMax = 1e7;
   if (rd.y > 0.0) { tMax = max((u.params.w - ro.y) / rd.y, 0.0); }
   gSteps = 0;
+  gLimit = MAX_STEPS;
   let h = trace(ro, rd, 0.0, tMax, 0);
 
   var col: vec3f;

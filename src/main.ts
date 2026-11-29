@@ -98,8 +98,11 @@ async function main() {
     if (keys.has('KeyD')) mx += 1;
     if (keys.has('KeyA')) mx -= 1;
     const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
-    if (keys.has('BracketLeft')) sunEl = Math.max(-0.2, sunEl - dt * 0.15);
-    if (keys.has('BracketRight')) sunEl = Math.min(1.5, sunEl + dt * 0.15);
+    // time of day: full 360° orbit, wrapping around (≈16 s per day at 0.4 rad/s)
+    const TAU = Math.PI * 2;
+    if (keys.has('BracketLeft')) sunEl -= dt * 0.4;
+    if (keys.has('BracketRight')) sunEl += dt * 0.4;
+    sunEl = ((sunEl % TAU) + TAU) % TAU;
     if (fly) {
       const sp = flySpeed * (sprint ? 6 : 1) * dt;
       const cam = cameraBasis(pos, yaw, pitch, 1);
