@@ -17,8 +17,18 @@ function showUnsupported(reason: string) {
     '<h2 style="margin:0 0 12px;font-size:22px">This scene needs WebGPU</h2>' +
     '<p style="margin:0 0 12px">Your browser can\'t start the GPU renderer right now.</p>' +
     '<p style="margin:0 0 12px;font-size:14px;opacity:.85">Try the latest Chrome, Edge, or Safari, or enable WebGPU in your browser settings. ' +
-    'Hardware acceleration must also be turned on.</p>' +
-    '<small style="opacity:.6">Details: ' + reason.replace(/[<&>]/g, '') + '</small></div>';
+    'Hardware acceleration must also be turned on.</p>';
+  const noAdapter = /no WebGPU adapter/i.test(reason);
+  if (noAdapter) {
+    overlay.innerHTML += '<h3 style="margin:0 0 8px;font-size:14px">On Bazzite / Linux (Wayland)? Chrome needs Vulkan on X11:</h3>' +
+      '<pre style="margin:0 0 12px;padding:10px;background:#111;color:#9be;border-radius:6px;overflow-x:auto;font-size:11px;text-align:left">' +
+      'flatpak run com.google.Chrome --ozone-platform=x11 --ignore-gpu-blocklist ' +
+      '--enable-unsafe-webgpu --use-angle=vulkan ' +
+      '--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan ' +
+      window.location.href.replace(/[&<>]/g, '') + '</pre>' +
+      '<p style="margin:0 0 12px;font-size:13px;opacity:.8">Or, from this repo: <code>npm run dev:open</code> launches the right Chrome with these flags automatically.</p>';
+  }
+  overlay.innerHTML += '<small style="opacity:.6">Details: ' + reason.replace(/[<&>]/g, '') + '</small></div>';
   overlay.classList.remove('hidden');
 }
 
