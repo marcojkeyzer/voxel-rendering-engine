@@ -96,12 +96,13 @@ fn ssdmGrad(p: vec3f, e: f32) -> vec3f {
 
 fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
   let L = h.level;
-  if (L < 6) { return h; }        // fine levels already have real voxel foliage
+  if (L < 4) { return h; }        // near levels already have real voxel foliage
   let p0 = ro + rd * h.t;
   let vs = vsOf(L);
-  // band stays metres-scale (NOT scaled by voxel size), so SSDM adds sub-voxel thickness +
-  // detail consistently however coarse the far level is. Larger band = thicker distant canopy.
-  let band = 40.0;
+  // band scales with the level's voxel size so displacement reads at medium AND far range
+  // (proportional to the coarse voxel instead of a fixed huge band). Clamp so near levels get
+  // a modest thickness and far ones get thick, solid-looking canopy.
+  let band = clamp(vs * 4.0, 3.0, 48.0);
   let N = 48;
   var acc = 0.0;
   var tN = h.t;
