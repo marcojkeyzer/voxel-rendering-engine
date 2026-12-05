@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node tools/dev.mjs",
+    "open": "bash tools/open-bazzite.sh",
     "dev:open": "node tools/dev.mjs --open",
     "build": "tsc && vite build",
     "preview": "vite preview",

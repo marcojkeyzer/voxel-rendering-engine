@@ -9,8 +9,9 @@
 ## Bazzite / Wayland WebGPU
 - Chrome Wayland has no Vulkan → no WebGPU adapter. Use X11/XWayland flags:
   `--ozone-platform=x11 --ignore-gpu-blocklist --enable-unsafe-webgpu --use-angle=vulkan --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan`
-- Fully quit Chrome before relaunch (background keeps old session).
-- Verify Via `chrome://gpu`; `vulkaninfo --summary` clean → broken layers silently kill the adapter. `VK_LOADER_DEBUG=all` for failures.
+- **Why "no adapter" despite flags:** Chrome refuses to start twice — it hands the URL to the already-running instance, which is on the Wayland backend (no Vulkan). Fix: a dedicated `--user-data-dir` forces a fresh X11/Vulkan instance. `npm run open` / `tools/open-bazzite.sh` does this (profile `$HOME/.cache/voxel-chrome`).
+- Only flatpak Chrome installed (no native) on this box; script auto-selects flatpak.
+- Verify via `chrome://gpu`; `vulkaninfo --summary` clean → broken layers silently kill the adapter. `VK_LOADER_DEBUG=all` for failures.
 
 ## Rendering
 - Day/night + speckle/clipping fixed at slider/tone side — check `constants.ts` flags on brightness/clip regressions.

@@ -20,13 +20,15 @@ function showUnsupported(reason: string) {
     'Hardware acceleration must also be turned on.</p>';
   const noAdapter = /no WebGPU adapter/i.test(reason);
   if (noAdapter) {
-    overlay.innerHTML += '<h3 style="margin:0 0 8px;font-size:14px">On Bazzite / Linux (Wayland)? Chrome needs Vulkan on X11:</h3>' +
+    overlay.innerHTML += '<h3 style="margin:0 0 8px;font-size:14px">On Bazzite / Linux (Wayland)? Chrome needs Vulkan on X11, and must not attach to a running Wayland instance:</h3>' +
+      '<p style="margin:0 0 8px;font-size:13px;opacity:.9">Easiest, from this repo: <code style="background:#111;padding:2px 6px;border-radius:4px">npm run open</code></p>' +
       '<pre style="margin:0 0 12px;padding:10px;background:#111;color:#9be;border-radius:6px;overflow-x:auto;font-size:11px;text-align:left">' +
       'flatpak run com.google.Chrome --ozone-platform=x11 --ignore-gpu-blocklist ' +
       '--enable-unsafe-webgpu --use-angle=vulkan ' +
       '--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan ' +
+      '--user-data-dir="$HOME/.cache/voxel-chrome" ' +
       window.location.href.replace(/[&<>]/g, '') + '</pre>' +
-      '<p style="margin:0 0 12px;font-size:13px;opacity:.8">Or, from this repo: <code>npm run dev:open</code> launches the right Chrome with these flags automatically.</p>';
+      '<p style="margin:0 0 12px;font-size:12px;opacity:.7">The dedicated profile forces a fresh X11/Vulkan instance; without it an already-running Chrome swallows the launch with its Wayland backend.</p>';
   }
   overlay.innerHTML += '<small style="opacity:.6">Details: ' + reason.replace(/[<&>]/g, '') + '</small></div>';
   overlay.classList.remove('hidden');
