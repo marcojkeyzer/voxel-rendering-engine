@@ -42,4 +42,6 @@ RenderLoop ─► VoxelRenderer.ts (streaming, pipelines, heights)
 
 ## Active experiment: SSDM (branch experiment/ssdm-perpixel-depth)
 Screen-space per-pixel depth displacement of far foliage (`?ssdm=1`) to get thick, high-res
-foliage at very long view distances without voxel-per-leaf cost. Fully documented in `SSDM.md`.
+foliage at very long view distances without voxel-per-leaf cost. Height field baked once into a
+GPU 3D texture (`shaders/bake.ts`), sampled per-pixel with fixed cost (not view-distance scaled).
+`Max voxel size` slider = render distance (clipmap levels). Fully documented in `SSDM.md`.

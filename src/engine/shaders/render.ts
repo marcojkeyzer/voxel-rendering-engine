@@ -28,6 +28,9 @@ struct U {
 @group(0) @binding(1) var vox: texture_3d<u32>;     // levels 0..LPT-1
 @group(0) @binding(3) var voxB: texture_3d<u32>;    // levels LPT..2*LPT-1
 @group(0) @binding(2) var bricks: texture_3d<u32>;
+@group(0) @binding(4) var ssdmTex: texture_3d<f32>;  // baked SSDM foliage height field (once)
+@group(0) @binding(5) var ssdmSamp: sampler;
+const SSDM_TILE_INV: f32 = 1.0 / 24.0;   // world->texture tile scale (matches bake)
 
 struct Hit { t: f32, vox: u32, level: i32, n: vec3f, ok: bool }
 var<private> gSteps: i32;
@@ -75,19 +78,10 @@ fn occ(L: i32, v: vec3i) -> f32 {
 // shell — it can't show THICK dense foliage at long range. SSDM per-pixel displaces the hit
 // into a high-frequency leaf-cluster depth field, giving layered, solid-looking foliage out
 // to very long view distances without voxel-per-leaf cost. Enabled with ?ssdm=1.
-// SSDM in its final form: per-pixel relief detail on ALL foliage (every level, leaf + grass).
-// The "very high-resolution texture" is a coherent leaf-cluster field evaluated per-pixel, at a
-// level-aware frequency — so up close it reads as crisp leaf detail (not grain), and far it stays
-// low-frequency enough to read as clean canopy (no fuzz). A y-up relief normal keeps foliage lit
-// by sky/sun (no darkening); a deeper band only kicks in on coarse leaves for thickness.
-
-// Coherent leaf-cluster detail at frequency k (k = features-per-voxel).
-fn ssdmK(p: vec3f, k: f32) -> f32 {
-  let a = noise3(p * k) * 0.5 + 0.5;
-  let b = noise3(p * k * 2.5 + vec3f(7.3, 13.1, 5.7)) * 0.5 + 0.5;
-  let c = noise3(p * k * 5.0 + vec3f(21.7, 8.1, 3.3)) * 0.5 + 0.5;
-  return clamp(a * 0.5 + b * 0.32 + c * 0.18, 0.0, 1.0);
-}
+// SSDM: per-pixel TRUE displacement of foliage. The "very high-resolution texture" is a
+// height field BAKED ONCE into ssdmTex at startup; every fragment just samples it (fixed,
+// once-off cost independent of view distance) instead of recomputing distance-scaled noise.
+fn ssdmH(p: vec3f) -> f32 { return textureSampleLevel(ssdmTex, ssdmSamp, p * SSDM_TILE_INV, 0.0).r; }
 
 fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
   let L = h.level;
@@ -97,16 +91,12 @@ fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
   var outh = h;
   if (hAmp < 1e-3) { return outh; }
 
-  // constant-texel-density height texture (the 'very high-res texture'): frequency follows the
-  // per-pixel world footprint so it's crisp up close and mips cleanly with distance.
-  let texels = u.res.x / u.res.z;
-  let k = clamp(0.5 * texels / max(h.t, 0.5), 0.35, 26.0);
-
   // base outward surface normal
   let n = normalize(select(vec3f(0.0, 1.0, 0.0), h.n, dot(h.n, h.n) > 0.5));
 
-  // world-space displacement amplitude (how far features push OUT from the surface)
-  let amp = clamp(vs * 0.35, 0.2, 6.0) * hAmp;
+  // FIXED world-space displacement amplitude: once-off constant cost AND constant reach, NOT
+  // scaled by view distance or voxel size. Detail comes from sampling the baked hi-res texture.
+  let amp = 0.6 * hAmp;
 
   // ---- TRUE displacement: march the view ray toward the camera through the height field and
   //      move the actual Hit.t to where the ray exits the displaced solid. This genuinely pushes
@@ -122,7 +112,7 @@ fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
     let t = h.t - stepT * f32(i);
     let p = ro + rd * t;
     let rayH = max(dot(p - p0, n), 0.0);          // height above base plane, outward
-    let surfH = amp * ssdmK(p, k);                // displaced surface height at this point
+    let surfH = amp * ssdmH(p);                   // displaced surface height at this point
     if (rayH >= surfH) {                          // ray has exited the bump: it's the surface
       tHit = t; found = true; break;
     }
@@ -134,7 +124,7 @@ fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
     for (var r = 0; r < 8; r++) {
       let md = (lo + hi) * 0.5;
       let p = ro + rd * md;
-      let inS = max(dot(p - p0, n), 0.0) < amp * ssdmK(p, k);
+      let inS = max(dot(p - p0, n), 0.0) < amp * ssdmH(p);
       if (inS) { lo = md; } else { hi = md; }
     }
     tHit = (lo + hi) * 0.5;
@@ -148,8 +138,8 @@ fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
   T = normalize(T);
   let B = cross(n, T);
   let e = min(max(vs, 0.25) * 0.5, h.t * 0.01 + 0.15);
-  let dT = ssdmK(q + T * e, k) - ssdmK(q - T * e, k);
-  let dB = ssdmK(q + B * e, k) - ssdmK(q - B * e, k);
+  let dT = ssdmH(q + T * e) - ssdmH(q - T * e);
+  let dB = ssdmH(q + B * e) - ssdmH(q - B * e);
   let slope = amp / max(e, 1e-4);
   outh.n = normalize(n - T * dT * slope - B * dB * slope);
 

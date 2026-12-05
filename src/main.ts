@@ -89,11 +89,12 @@ async function main() {
   const persist = () => localStorage.setItem(STORE, JSON.stringify({
     sunEl, flySpeed, scale, zoomFov, upMode, voxel: r.baseVoxelSize, lod: r.lodSize,
     px: pos[0], py: pos[1], pz: pos[2], yaw, pitch, fly: fly ? 1 : 0,
-    ssdm: ssdmOn ? 1 : 0, ssdmH,
+    ssdm: ssdmOn ? 1 : 0, ssdmH, levels: r.levels,
   }));
   // ?ssdm=0/1 in the URL overrides; otherwise fall back to saved settings (default ON).
   let ssdmOn = (() => { const s = new URLSearchParams(location.search).get('ssdm'); return s !== null ? s === '1' : (saved.ssdm ?? 1) === 1; })();
   let ssdmH = saved.ssdmH ?? 1;
+  if (saved.levels) r.setLevels(saved.levels);
   r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod, ssdm: ssdmOn, ssdmH });
 
   let yaw = 0.6, pitch = -0.05, fly = false, vy = 0, ground = hs[si];
@@ -143,6 +144,11 @@ async function main() {
     () => r.lodSize,
     (v) => r.configure({ lodSize: v }),
     (v) => `${v} vox`);
+  // max voxel side = the coarsest voxel size at the horizon (render distance). Slider = levels.
+  slider('Max voxel size', 6, 16, 1,
+    () => r.levels,
+    (v) => r.setLevels(v),
+    (v) => `${(r.baseVoxelSize * 2 ** (v - 1)).toFixed(0)} m`);
   slider('Fly speed', 0, 100, 1,
     () => flyToSlider(flySpeed),
     (v) => { flySpeed = sliderToFly(v); },

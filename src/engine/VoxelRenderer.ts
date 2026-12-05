@@ -2,6 +2,7 @@ import { CLIP, BRICKS, BRICK, MAX_LEVELS, QUERY_POINTS, LOD_MIN, LOD_STEP, LOD_D
 import type { VoxelScene } from './Scene.ts';
 import { genWGSL, brickWGSL, queryWGSL } from './shaders/generate.ts';
 import { renderWGSL } from './shaders/render.ts';
+import { ssdmBakeWGSL, SSDM_BAKE_N, SSDM_BAKE_TILE } from './shaders/bake.ts';
 import { upscaleWGSL } from './shaders/upscale.ts';
 
 export interface CameraState {
@@ -24,7 +25,7 @@ const TEX = 0x04 /* TEXTURE_BINDING */ | 0x08; /* STORAGE_BINDING */
 export class VoxelRenderer {
   readonly device: GPUDevice;
   readonly scene: VoxelScene;
-  readonly levels: number;
+  levels: number;            // number of clipmap levels used (render distance), runtime-adjustable
   readonly origins: number[][];
   readonly ready: boolean[];
   lastJobs = 0;
@@ -32,6 +33,10 @@ export class VoxelRenderer {
   private voxTexA: GPUTexture;   // levels 0..LEVELS_PER_TEX-1
   private voxTexB: GPUTexture;   // the rest (only allocated if the scene needs them)
   private brickTex: GPUTexture;
+  private ssdmTex: GPUTexture;
+  private ssdmSamp: GPUSampler;
+  private ssdmBakeBuf: GPUBuffer;
+  private ssdmBakePipe!: GPUComputePipeline;
   private jobBuf: GPUBuffer;
   private uBuf: GPUBuffer;
   private uData = new ArrayBuffer(128 + 32 * MAX_LEVELS);
@@ -68,8 +73,8 @@ export class VoxelRenderer {
     this.format = format;
     this.scene = scene;
     this.levels = Math.min(scene.levels, MAX_LEVELS);
-    this.origins = Array.from({ length: this.levels }, () => [0, 0, 0]);
-    this.ready = new Array(this.levels).fill(false);
+    this.origins = Array.from({ length: MAX_LEVELS }, () => [0, 0, 0]);
+    this.ready = new Array(MAX_LEVELS).fill(false);
     this.baseVoxel = scene.baseVoxelSize;
     const voxDepth = (n: number) => CLIP * Math.max(1, Math.min(LEVELS_PER_TEX, n));
     this.voxTexA = device.createTexture({
@@ -81,6 +86,14 @@ export class VoxelRenderer {
     this.brickTex = device.createTexture({
       size: [BRICKS, BRICKS, BRICKS * this.levels], dimension: '3d', format: 'r32uint', usage: TEX,
     });
+    // SSDM foliage height-field texture, baked ONCE below (fixed high-res field; per-pixel
+    // displacement just samples it at constant cost regardless of view distance).
+    this.ssdmTex = device.createTexture({
+      size: [SSDM_BAKE_N, SSDM_BAKE_N, SSDM_BAKE_N], dimension: '3d', format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.ssdmSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
+    this.ssdmBakeBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.jobBuf = device.createBuffer({ size: JOB_STRIDE * MAX_JOBS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.uBuf = device.createBuffer({ size: this.uData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.qPts = device.createBuffer({ size: QUERY_POINTS * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -120,6 +133,8 @@ export class VoxelRenderer {
       { binding: 1, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
       { binding: 2, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
       { binding: 3, visibility: F, texture: { sampleType: 'uint', viewDimension: '3d' } },
+      { binding: 4, visibility: F, texture: { sampleType: 'float', viewDimension: '3d' } },
+      { binding: 5, visibility: F, sampler: { type: 'filtering' } },
     ] });
 
     this.upBGL = d.createBindGroupLayout({ entries: [
@@ -131,9 +146,10 @@ export class VoxelRenderer {
     this.upNear = d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
     this.upLin = d.createSampler({ magFilter: 'linear', minFilter: 'linear' });
 
-    const [genM, brickM, renderM, queryM, upM] = await Promise.all([
+    const [genM, brickM, ssdmBakeM, renderM, queryM, upM] = await Promise.all([
       this.module('generate', genWGSL(this.scene.wgsl)),
       this.module('bricks', brickWGSL),
+      this.module('ssdmBake', ssdmBakeWGSL),
       this.module('render', renderWGSL),
       this.module('query', queryWGSL(this.scene.wgsl)),
       this.module('upscale', upscaleWGSL),
@@ -159,6 +175,23 @@ export class VoxelRenderer {
     });
     this.queryPipe = await d.createComputePipelineAsync({ layout: 'auto', compute: { module: queryM, entryPoint: 'main' } });
 
+    // bake the SSDM foliage height field once (fills ssdmTex); per-frame displacement samples it.
+    const ssdmBakeBGL = d.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: C, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '3d' } },
+      { binding: 1, visibility: C, buffer: { type: 'uniform' } },
+    ] });
+    this.ssdmBakePipe = await d.createComputePipelineAsync({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [ssdmBakeBGL] }), compute: { module: ssdmBakeM, entryPoint: 'main' } });
+    const ssdmBakeBG = d.createBindGroup({ layout: ssdmBakeBGL, entries: [
+      { binding: 0, resource: this.ssdmTex.createView() }, { binding: 1, resource: { buffer: this.ssdmBakeBuf } },
+    ] });
+    d.queue.writeBuffer(this.ssdmBakeBuf, 0, new Float32Array([SSDM_BAKE_N, SSDM_BAKE_TILE, 0, 0]));
+    const bc = d.createCommandEncoder();
+    const bp = bc.beginComputePass();
+    bp.setPipeline(this.ssdmBakePipe); bp.setBindGroup(0, ssdmBakeBG);
+    bp.dispatchWorkgroups(Math.ceil(SSDM_BAKE_N / 8), Math.ceil(SSDM_BAKE_N / 8), Math.ceil(SSDM_BAKE_N / 4));
+    bp.end(); d.queue.submit([bc.finish()]);
+
     const viewA = this.voxTexA.createView();
     const viewB = this.voxTexB.createView();
     const brickView = this.brickTex.createView();
@@ -172,6 +205,7 @@ export class VoxelRenderer {
     this.renderBG = d.createBindGroup({ layout: renderBGL, entries: [
       { binding: 0, resource: { buffer: this.uBuf } }, { binding: 1, resource: viewA },
       { binding: 2, resource: brickView }, { binding: 3, resource: viewB },
+      { binding: 4, resource: this.ssdmTex.createView() }, { binding: 5, resource: this.ssdmSamp },
     ] });
     this.queryBG = d.createBindGroup({ layout: this.queryPipe.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: this.qPts } }, { binding: 1, resource: { buffer: this.qOut } },
@@ -206,6 +240,11 @@ export class VoxelRenderer {
   setSsdm(v: boolean): void { this.ssdm = v; }
   /** Adjust SSDM displacement height live (no re-stream). */
   setSsdmH(v: number): void { this.ssdmH = Math.min(4, Math.max(0, v)); }
+  /** Set render distance as the number of clipmap levels / max voxel size (re-streams used levels). */
+  setLevels(n: number): void {
+    this.levels = Math.max(1, Math.min(MAX_LEVELS, Math.round(n)));
+    this.ready.fill(false);
+  }
 
   /** Recenters every clipmap level on the camera and returns the regions that need regenerating. */
   private planJobs(cam: number[], initBudget: number): Job[] {
