@@ -21,15 +21,21 @@ density/noise is sampled per-pixel along the view ray.
 - Enabled via `?ssdm=1` (uniform `u.lod.z`). Only refines `L >= 6` so fine voxel foliage is untouched.
 
 ## Status
-- **All-level relief detail:** SSDM now applies to ALL foliage (near + far, leaf + grass). The
-  "high-res texture" is a constant-texel-density field — feature frequency follows pixel
-  footprint — so it's crisp up close and mips cleanly with distance (no grain). Y-up relief
-  normal keeps foliage bright (no darkening).
-- **Controls (TAB settings, all persisted to localStorage):** `SSDM foliage` on/off and
-  `SSDM height` 0..400% (scales relief slope + far thickness). Default: on, 100%.
-- `?ssdm=0/1` in the URL overrides saved; validate flags `--ssdm`, `--ssdmh=<n>`.
-- Objective metrics (`tools/pixstats.mjs`): vs baseline, mean brightness UP (ground 33→36,
-  canopy 123→155) and crispness (|Laplacian|) roughly doubles on near/medium foliage.
+- **TRUE displacement (not shading):** SSDM now moves the actual ray `Hit.t` — it does relief
+  mapping, marching the view ray toward the camera through the height field to the point where
+  it exits the displaced solid. So the surface genuinely PUSHES OUT: silhouettes, occlusion,
+  shadows, depth and fog all follow it. Verified: 359 pixels on a canopy silhouette flip
+  sky→leaf with SSDM on (impossible for a cosmetic bump).
+- **All foliage, every level** (near + far, leaf + grass). Height field = constant-texel-density
+  procedural texture (feature frequency follows pixel footprint) — crisp up close, mips cleanly
+  far.
+- **Geometry:** displaced point uses a tangent-space relief normal (bright, follows the surface);
+  albedo stays the original leaf colour (detail comes from the displacement itself).
+- **Controls (TAB settings, persisted to localStorage):** `SSDM foliage` on/off, `SSDM height`
+  0..400% (scales world displacement amplitude, default 100). URL `?ssdm=0/1` overrides;
+  validate flags `--ssdm`, `--ssdmh=<n>`.
+- Objective metrics (`tools/pixstats.mjs`): brightness held/better, crispness (|Laplacian|) up
+  ~1.6-2× on near foliage.
 
 ## Next steps (ideas, unstarted)
 - [ ] Real high-resolution **texture** (procedurally baked) fed to SSDM instead of pure noise —

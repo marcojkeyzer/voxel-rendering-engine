@@ -93,50 +93,67 @@ fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
   let L = h.level;
   let p0 = ro + rd * h.t;
   let vs = vsOf(L);
-  // Constant texel density = the 'very high-resolution texture': feature frequency follows the
-  // per-pixel world footprint at this distance (texels/radian over range), so detail is crisp
-  // up close, automatically mips down cleanly with distance, and never degenerates into grain.
   let hAmp = clamp(f32(u.lod.w) * 0.01, 0.0, 4.0);   // adjustable displacement height
-  let texels = u.res.x / u.res.z;   // pixels per radian proxy (width / tanHalfFov)
+  var outh = h;
+  if (hAmp < 1e-3) { return outh; }
+
+  // constant-texel-density height texture (the 'very high-res texture'): frequency follows the
+  // per-pixel world footprint so it's crisp up close and mips cleanly with distance.
+  let texels = u.res.x / u.res.z;
   let k = clamp(0.5 * texels / max(h.t, 0.5), 0.35, 26.0);
-  let e = min(max(vs, 0.25) * 0.5, h.t * 0.01 + 0.15);   // relief epsilon ~ a few px footprint
-  let hx = ssdmK(p0 + vec3f(e, 0.0, 0.0), k) - ssdmK(p0 - vec3f(e, 0.0, 0.0), k);
-  let hz = ssdmK(p0 + vec3f(0.0, 0.0, e), k) - ssdmK(p0 - vec3f(0.0, 0.0, e), k);
-  let S = 1.0 / e;
-  // y-up relief bump: keeps foliage facing sky/sun -> bright, and detail is lit directional (crisp).
-  // height multiplier scales the relief slope so 'displacement height' is adjustable.
-  let bump = vec3f(-hx * S * hAmp, 1.0, -hz * S * hAmp);
-  let base = select(vec3f(0.0, 1.0, 0.0), h.n, dot(h.n, h.n) > 0.5);
-  let n = normalize(mix(normalize(base), bump, 0.55));
 
-  // keep the base colour INTACT; detail shows through lighting only (no dark grain mask).
-  let m = ssdmK(p0, k);
-  let lit = clamp(1.0 + 0.12 * hAmp * (m * 2.0 - 1.0), 0.8, 1.22);
+  // base outward surface normal
+  let n = normalize(select(vec3f(0.0, 1.0, 0.0), h.n, dot(h.n, h.n) > 0.5));
 
-  // thickness displacement only on coarse (far) foliage: solid, layered canopy at range.
-  var tN = h.t;
-  let depthK = 0.0;
-  if (L >= 6) {
-    let band = min(44.0, vs * 4.0) * hAmp;
-    let N = 44;
-    var acc = 0.0;
-    var hitIdx = -1;
-    var idx = 1;
-    while (idx <= N && hitIdx < 0) {
-      let frac = f32(idx) / f32(N);
-      acc += ssdmK(p0 + rd * band * frac, k) * (band / f32(N));
-      if (acc > 1.0) { hitIdx = idx; tN = h.t + band * frac; }
-      idx += 1;
+  // world-space displacement amplitude (how far features push OUT from the surface)
+  let amp = clamp(vs * 0.35, 0.2, 6.0) * hAmp;
+
+  // ---- TRUE displacement: march the view ray toward the camera through the height field and
+  //      move the actual Hit.t to where the ray exits the displaced solid. This genuinely pushes
+  //      the surface out, so silhouettes, occlusion, depth and shadows all follow it.
+  let cosN = max(dot(-rd, n), 1e-4);
+  let tLo = max(max(h.t - amp / cosN, h.t * 0.5), 0.0);
+  let STEPS = 28;
+  let stepT = (h.t - tLo) / f32(STEPS);
+  var tHit = h.t;
+  var lo = h.t;          // last sample still inside the displaced solid
+  var found = false;
+  for (var i = 1; i <= STEPS; i++) {
+    let t = h.t - stepT * f32(i);
+    let p = ro + rd * t;
+    let rayH = max(dot(p - p0, n), 0.0);          // height above base plane, outward
+    let surfH = amp * ssdmK(p, k);                // displaced surface height at this point
+    if (rayH >= surfH) {                          // ray has exited the bump: it's the surface
+      tHit = t; found = true; break;
     }
+    lo = t;
+  }
+  if (found) {
+    // binary refine the crossing between lo (inside) and tHit (outside)
+    var hi = tHit;
+    for (var r = 0; r < 8; r++) {
+      let md = (lo + hi) * 0.5;
+      let p = ro + rd * md;
+      let inS = max(dot(p - p0, n), 0.0) < amp * ssdmK(p, k);
+      if (inS) { lo = md; } else { hi = md; }
+    }
+    tHit = (lo + hi) * 0.5;
+    outh.t = tHit;
   }
 
-  let c = vec3f(f32(h.vox & 255u), f32((h.vox >> 8u) & 255u), f32((h.vox >> 16u) & 255u));
-  let nc = clamp(c * lit, vec3f(0.0), vec3f(255.0));
-  var outh = h;
-  outh.t = tN;
-  outh.n = n;
-  outh.vox = (h.vox & 0xFF000000u) | (u32(nc.z) << 16u) | (u32(nc.y) << 8u) | u32(nc.x);
-  return outh;
+  // relief normal from the height field in tangent space (matches the displaced surface).
+  let q = ro + rd * outh.t;
+  var T = cross(n, vec3f(0.0, 1.0, 0.0));
+  if (dot(T, T) < 1e-4) { T = cross(n, vec3f(1.0, 0.0, 0.0)); }
+  T = normalize(T);
+  let B = cross(n, T);
+  let e = min(max(vs, 0.25) * 0.5, h.t * 0.01 + 0.15);
+  let dT = ssdmK(q + T * e, k) - ssdmK(q - T * e, k);
+  let dB = ssdmK(q + B * e, k) - ssdmK(q - B * e, k);
+  let slope = amp / max(e, 1e-4);
+  outh.n = normalize(n - T * dT * slope - B * dB * slope);
+
+  return outh;   // albedo is the original leaf colour; the displacement itself is the detail
 }
 
 fn marchVoxels(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32, nIn: vec3f) -> Hit {
