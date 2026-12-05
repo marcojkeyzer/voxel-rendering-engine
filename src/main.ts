@@ -78,7 +78,8 @@ async function main() {
     sunEl, flySpeed, scale, zoomFov, upMode, voxel: r.baseVoxelSize, lod: r.lodSize,
     px: pos[0], py: pos[1], pz: pos[2], yaw, pitch, fly: fly ? 1 : 0,
   }));
-  r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod });
+  const ssdmOn = new URLSearchParams(location.search).get('ssdm') === '1';
+  r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod, ssdm: ssdmOn });
 
   let yaw = 0.6, pitch = -0.05, fly = false, vy = 0, ground = hs[si];
   if (saved.px !== undefined) { pos[0] = saved.px; pos[1] = saved.py; pos[2] = saved.pz; }

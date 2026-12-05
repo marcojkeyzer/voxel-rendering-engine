@@ -29,8 +29,12 @@ if (!adapter) throw new Error('no adapter');
 // voxel textures are 512 MB each; the upload staging buffer needs the higher maxBufferSize
 const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize: adapter.limits.maxBufferSize } });
 device.addEventListener?.('uncapturederror', (e: any) => console.error('GPU error:', e.error?.message));
-const scene = scenes[process.argv[2] ?? 'forest'];
+const args = process.argv.slice(2);
+const scene = scenes[args.find((a) => !a.startsWith('-')) ?? 'forest'];
+const ssdm = args.includes('--ssdm');
+const tag = ssdm ? '.ssdm' : '';
 const r = new VoxelRenderer(device, 'rgba8unorm', scene);
+r.configure({ ssdm });
 await r.init();
 console.log('shaders + pipelines OK');
 
@@ -66,7 +70,7 @@ for (const v of views) {
   await out.mapAsync(GPUMapMode.READ);
   const px = new Uint8Array(out.getMappedRange().slice(0));
   out.unmap();
-  writeFileSync(`snapshots/${v.name}.png`, png(W, H, px));
+  writeFileSync(`snapshots/${v.name}${tag}.png`, png(W, H, px));
   console.log(`${v.name}: ${(performance.now() - t).toFixed(1)} ms (incl. readback)`);
 }
 process.exit(0);

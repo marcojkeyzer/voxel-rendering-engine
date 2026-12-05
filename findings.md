@@ -11,6 +11,7 @@
 
 ## Rendering
 - Day/night + speckle/clipping fixed at slider/tone side — check `constants.ts` flags on brightness/clip regressions.
+- SSDM: distant ground in aerial view renders as M_LEAF canopy, so per-pixel foliage displacement (`?ssdm=1`) mottles what looks like "ground" at range — near ground (true M_LEVEL) stays byte-identical. Good guard check: `ground.png` must not change with `validate --ssdm`.
 
 ## Process
 - Keep snapshots diffable in git to catch visual regressions. Don't commit `dist/` or `node_modules`.

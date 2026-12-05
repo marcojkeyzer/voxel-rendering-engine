@@ -70,6 +70,69 @@ fn occ(L: i32, v: vec3i) -> f32 {
   return select(0.0, 1.0, (voxAt(L, v) >> 24u) != 0u);
 }
 
+// ---- SSDM: screen-space per-pixel depth displacement of far foliage (experiment) ----
+// The ray-march stops at the first occupied voxel, so a coarse far leaf voxel is a hollow
+// shell — it can't show THICK dense foliage at long range. SSDM per-pixel displaces the hit
+// into a high-frequency leaf-cluster depth field, giving layered, solid-looking foliage out
+// to very long view distances without voxel-per-leaf cost. Enabled with ?ssdm=1.
+// Fine levels (L < 6) already carry real voxel leaf detail, so SSDM only refines coarse ones.
+
+// High-freq procedural leaf-cluster depth field (world units; densest detail ~0.3-1 m).
+// This plays the role of a very-high-resolution foliage texture: per-pixel mottling that
+// survives at long view distance because it's evaluated at the pixel, not baked into voxels.
+fn ssdmDens(p: vec3f) -> f32 {
+  let a = noise3(p * 2.2) * 0.5 + 0.5;            // ~1-2 m leaf clusters
+  let b = noise3(p * 9.0 + vec3f(7.3, 13.1, 5.7)) * 0.5 + 0.5;  // fine leaves ~0.1-0.3 m
+  let mo = noise3(p * 4.0 + 21.7) * 0.5 + 0.5;    // albedo mottle
+  return smoothstep(0.42, 0.85, a) * mix(0.3, 1.0, b) * mix(0.55, 1.0, mo);
+}
+// Gradient pointing toward decreasing density (outward, toward the canopy shell).
+fn ssdmGrad(p: vec3f, e: f32) -> vec3f {
+  return normalize(vec3f(
+    ssdmDens(p + vec3f(e, 0.0, 0.0)) - ssdmDens(p - vec3f(e, 0.0, 0.0)),
+    ssdmDens(p + vec3f(0.0, e, 0.0)) - ssdmDens(p - vec3f(0.0, e, 0.0)),
+    ssdmDens(p + vec3f(0.0, 0.0, e)) - ssdmDens(p - vec3f(0.0, 0.0, e))));
+}
+
+fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
+  let L = h.level;
+  if (L < 6) { return h; }        // fine levels already have real voxel foliage
+  let p0 = ro + rd * h.t;
+  let vs = vsOf(L);
+  // band stays metres-scale (NOT scaled by voxel size), so SSDM adds sub-voxel thickness +
+  // detail consistently however coarse the far level is. Larger band = thicker distant canopy.
+  let band = 40.0;
+  let N = 48;
+  var acc = 0.0;
+  var tN = h.t;
+  var hitIdx = -1;
+  var idx = 1;
+  while (idx <= N && hitIdx < 0) {
+    let frac = f32(idx) / f32(N);
+    let p = p0 + rd * band * frac;
+    acc += ssdmDens(p) * (band / f32(N));
+    if (acc > 1.0) { hitIdx = idx; tN = h.t + band * frac; }
+    idx += 1;
+  }
+  if (hitIdx < 0) { tN = h.t; }   // sparse gap: keep the shell and shade normally
+  let e = max(1.0, 0.05 * vs);
+  let dp = p0 + rd * (tN - h.t);
+  let n = ssdmGrad(dp, e);
+  let d = ssdmDens(dp);
+  let depthK = clamp((tN - h.t) / max(band, 1e-3), 0.0, 1.0);
+  // source albedo already holds the coarse canopy tint; add per-pixel leaf mottle + thickness
+  // shading: bright outer faces, darker through accumulated interior depth, sparse gaps lower
+  // the albedo so thin canopy reads wispy.
+  let lit = clamp(0.35 + 0.65 * d + 0.25 * (1.0 - ssdmDens(dp + n * e)) - 0.35 * depthK, 0.0, 1.0);
+  let c = vec3f(f32(h.vox & 255u), f32((h.vox >> 8u) & 255u), f32((h.vox >> 16u) & 255u));
+  let nc = clamp(c * lit, vec3f(0.0), vec3f(255.0));
+  var outh = h;
+  outh.t = tN;
+  outh.n = select(n, -n, dot(n, -rd) < 0.0);
+  outh.vox = (h.vox & 0xFF000000u) | (u32(nc.z) << 16u) | (u32(nc.y) << 8u) | u32(nc.x);
+  return outh;
+}
+
 fn marchVoxels(ro: vec3f, rd: vec3f, invd: vec3f, t0: f32, t1: f32, L: i32, nIn: vec3f) -> Hit {
   var h: Hit; h.ok = false;
   let vs = vsOf(L);
@@ -390,7 +453,10 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   if (rd.y > 0.0) { tMax = max((u.params.w - ro.y) / rd.y, 0.0); }
   gSteps = 0;
   gLimit = MAX_STEPS;
-  let h = trace(ro, rd, 0.0, tMax, 0);
+  var h = trace(ro, rd, 0.0, tMax, 0);
+  if (i32(u.lod.z) == 1 && h.ok && (h.vox >> 24u) == MAT_LEAF) {
+    h = ssdmDisplace(ro, rd, h);
+  }
 
   var col: vec3f;
   var tHit = 1e9;

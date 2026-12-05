@@ -39,3 +39,7 @@ RenderLoop ─► VoxelRenderer.ts (streaming, pipelines, heights)
 ## Open questions
 - Brick size 8³ vs 16³ for occupancy-skip efficiency.
 - Fixed-max vs dynamic textures for long-term memory.
+
+## Active experiment: SSDM (branch experiment/ssdm-perpixel-depth)
+Screen-space per-pixel depth displacement of far foliage (`?ssdm=1`) to get thick, high-res
+foliage at very long view distances without voxel-per-leaf cost. Fully documented in `SSDM.md`.

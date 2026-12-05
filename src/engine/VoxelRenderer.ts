@@ -37,6 +37,7 @@ export class VoxelRenderer {
   private uData = new ArrayBuffer(128 + 32 * MAX_LEVELS);
   private baseVoxel: number;  // finest voxel size (m), runtime-adjustable
   private lodN = LOD_DEFAULT; // clipmap box size in voxels, runtime-adjustable
+  private ssdm = false;      // screen-space depth-displacement experiment flag
   private genPipe!: GPUComputePipeline;
   private brickPipe!: GPUComputePipeline;
   private renderPipe!: GPURenderPipeline;
@@ -189,12 +190,13 @@ export class VoxelRenderer {
    * Changes the finest voxel size and/or the clipmap box size (LOD distance) at runtime.
    * Every level is regenerated on the next frame (in one frame, no pipeline rebuild).
    */
-  configure(opts: { baseVoxelSize?: number; lodSize?: number }): void {
+  configure(opts: { baseVoxelSize?: number; lodSize?: number; ssdm?: boolean }): void {
     if (opts.baseVoxelSize !== undefined) this.baseVoxel = opts.baseVoxelSize;
     if (opts.lodSize !== undefined) {
       const n = Math.round(opts.lodSize / LOD_STEP) * LOD_STEP;
       this.lodN = Math.min(CLIP, Math.max(LOD_MIN, n));
     }
+    if (opts.ssdm !== undefined) this.ssdm = opts.ssdm;
     this.ready.fill(false);
   }
 
@@ -270,7 +272,7 @@ export class VoxelRenderer {
     f.set([width, height, Math.tan(cam.fovY / 2), width / height], 16);
     f.set([sunDir[0], sunDir[1], sunDir[2], time], 20);
     f.set([this.baseVoxel, this.levels, this.scene.waterLevel ?? -1e9, this.scene.maxY], 24);
-    iv.set([this.lodN, this.lodN / BRICK, 0, 0], 28);
+    iv.set([this.lodN, this.lodN / BRICK, this.ssdm ? 1 : 0, 0], 28);
     const N = this.lodN;
     for (let L = 0; L < this.levels; L++) {
       const o = this.origins[L];

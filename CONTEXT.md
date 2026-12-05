@@ -20,4 +20,6 @@ WebGPU voxel renderer (Nanite-style), procedural sparse virtualized clipmap, GPU
 
 **Invariants:** 16 nested toroidal clipmap levels, finest 0.1 m (doubling → 3276.8 m), box default 128³ (max 256³), ~210 km view. Voxel textures fixed at 256³ → ~1 GB GPU even at default size. GPU-generated world, nothing on disk.
 
-**Fastest loop:** edit shader → `npm run validate` → check snapshots. No build step (tools use `--experimental-strip-types`).
+**Fastest loop:** edit shader → `npm run validate` → check snapshots. No build step (tools use `--experimental-strip-types`). `validate -- --ssdm` adds a `?ssdm=1`-style pass variant.
+
+**Active experiment (branch `experiment/ssdm-perpixel-depth`):** SSDM — screen-space per-pixel depth displacement for thick long-range foliage, toggled with `?ssdm=1`. Plan/status → `SSDM.md`.
