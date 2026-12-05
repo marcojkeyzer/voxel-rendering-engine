@@ -1,5 +1,8 @@
 # Findings, Tips & Learnings
 
+## Dev workflow
+- Run `npm run dev` from any cwd (script pins its own root); default port 9259 avoids Vite's 5173 collisions. `dev:open` auto-launches WebGPU-capable Chrome with the Wayland/XWayland Vulkan flags.
+
 ## Validation loop
 - `npm run validate` = headless compile + PNGs. Fastest cycle: edit shader → validate → check `snapshots/`. No build step (tools use `--experimental-strip-types`).
 

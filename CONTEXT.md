@@ -3,7 +3,7 @@
 WebGPU voxel renderer (Nanite-style), procedural sparse virtualized clipmap, GPU ray-marched. See ARCHITECTURE.md (decisions/roadmap) and findings.md (learnings).
 
 ## Quick facts
-- `npm run dev` (Chrome/Edge WebGPU); `npm run validate` = headless compile + PNGs → `./snapshots`
+- `npm run dev` (Chrome/Edge WebGPU) — serves on **port 9259** (override with `$PORT`); root auto-detected from the script's own location so it works from any cwd. `npm run dev:open` also launches the x11/Vulkan Chrome. `npm run validate` = headless compile + PNGs → `./snapshots`
 - TypeScript + Vite, WGSL, WebGPU. No runtime deps. Scene: `?scene=<key>`
 - Bazzite/Wayland: Chrome needs XWayland + Vulkan flags (else no adapter) — see README
 
