@@ -21,7 +21,7 @@ const port = Number(process.env.PORT ?? 9259);
 const vite = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx',
   ['vite', '--port', String(port), '--strictPort', '--host'], { cwd: root, stdio: 'inherit' });
 
-const url = `http://localhost:${port}?ssdm=1`;
+const url = `http://localhost:${port}`;
 setTimeout(() => console.log(`dev: serving at ${url}`), 2500);
 
 // 3. optionally open in a WebGPU-capable Chrome — delegate to the robust script, which

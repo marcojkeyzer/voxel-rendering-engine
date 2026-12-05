@@ -89,9 +89,12 @@ async function main() {
   const persist = () => localStorage.setItem(STORE, JSON.stringify({
     sunEl, flySpeed, scale, zoomFov, upMode, voxel: r.baseVoxelSize, lod: r.lodSize,
     px: pos[0], py: pos[1], pz: pos[2], yaw, pitch, fly: fly ? 1 : 0,
+    ssdm: ssdmOn ? 1 : 0, ssdmH,
   }));
-  let ssdmOn = new URLSearchParams(location.search).get('ssdm') === '1';
-  r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod, ssdm: ssdmOn });
+  // ?ssdm=0/1 in the URL overrides; otherwise fall back to saved settings (default ON).
+  let ssdmOn = (() => { const s = new URLSearchParams(location.search).get('ssdm'); return s !== null ? s === '1' : (saved.ssdm ?? 1) === 1; })();
+  let ssdmH = saved.ssdmH ?? 1;
+  r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod, ssdm: ssdmOn, ssdmH });
 
   let yaw = 0.6, pitch = -0.05, fly = false, vy = 0, ground = hs[si];
   if (saved.px !== undefined) { pos[0] = saved.px; pos[1] = saved.py; pos[2] = saved.pz; }
@@ -167,6 +170,10 @@ async function main() {
     (v) => `${v.toFixed(0)}°`);
   select('Upscale', ['None', 'Nearest', 'Linear', 'Sharpen'], () => upMode, (v) => { upMode = v; });
   select('SSDM foliage', ['Off', 'On'], () => (ssdmOn ? 1 : 0), (v) => { ssdmOn = v === 1; r.setSsdm(ssdmOn); });
+  slider('SSDM height', 0, 400, 5,
+    () => ssdmH * 100,
+    (v) => { ssdmH = v / 100; r.setSsdmH(ssdmH); },
+    (v) => `${v.toFixed(0)}%`);
 
   // --- teleport to the screenshot locations (the elevated ones fly, so they don't fall)
   type Loc = { pos: number[]; yaw: number; pitch: number; fly: boolean; sunEl?: number; voxel?: number; lod?: number };

@@ -20,11 +20,16 @@ density/noise is sampled per-pixel along the view ray.
   albedo with leaf mottle + interior-depth shading.
 - Enabled via `?ssdm=1` (uniform `u.lod.z`). Only refines `L >= 6` so fine voxel foliage is untouched.
 
-## Status (milestone 1: proof of effect)
-- Toggle + plumbing wired (`VoxelRenderer.configure`, `main.ts`, `validate --ssdm`).
-- Compiles + renders; snapshots `aerial.ssdm.png`, `canopy.ssdm.png` in `./snapshots`.
-- vs baseline: distant canopy much darker/thicker, jagged irregular silhouettes, dense per-pixel
-  detail, detail survives into fog at long range. Near-ground view byte-identical (guard correct).
+## Status
+- **All-level relief detail:** SSDM now applies to ALL foliage (near + far, leaf + grass). The
+  "high-res texture" is a constant-texel-density field — feature frequency follows pixel
+  footprint — so it's crisp up close and mips cleanly with distance (no grain). Y-up relief
+  normal keeps foliage bright (no darkening).
+- **Controls (TAB settings, all persisted to localStorage):** `SSDM foliage` on/off and
+  `SSDM height` 0..400% (scales relief slope + far thickness). Default: on, 100%.
+- `?ssdm=0/1` in the URL overrides saved; validate flags `--ssdm`, `--ssdmh=<n>`.
+- Objective metrics (`tools/pixstats.mjs`): vs baseline, mean brightness UP (ground 33→36,
+  canopy 123→155) and crispness (|Laplacian|) roughly doubles on near/medium foliage.
 
 ## Next steps (ideas, unstarted)
 - [ ] Real high-resolution **texture** (procedurally baked) fed to SSDM instead of pure noise —

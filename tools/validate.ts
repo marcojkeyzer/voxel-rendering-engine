@@ -32,9 +32,10 @@ device.addEventListener?.('uncapturederror', (e: any) => console.error('GPU erro
 const args = process.argv.slice(2);
 const scene = scenes[args.find((a) => !a.startsWith('-')) ?? 'forest'];
 const ssdm = args.includes('--ssdm');
-const tag = ssdm ? '.ssdm' : '';
+const ssdmH = Number(args.find((a) => a.startsWith('--ssdmh='))?.split('=')[1] ?? 1);
+const tag = (ssdm ? '.ssdm' : '') + (ssdmH !== 1 && ssdm ? `-h${ssdmH}` : '');
 const r = new VoxelRenderer(device, 'rgba8unorm', scene);
-r.configure({ ssdm });
+r.configure({ ssdm, ssdmH });
 await r.init();
 console.log('shaders + pipelines OK');
 

@@ -75,61 +75,66 @@ fn occ(L: i32, v: vec3i) -> f32 {
 // shell — it can't show THICK dense foliage at long range. SSDM per-pixel displaces the hit
 // into a high-frequency leaf-cluster depth field, giving layered, solid-looking foliage out
 // to very long view distances without voxel-per-leaf cost. Enabled with ?ssdm=1.
-// Fine levels (L < 6) already carry real voxel leaf detail, so SSDM only refines coarse ones.
+// SSDM in its final form: per-pixel relief detail on ALL foliage (every level, leaf + grass).
+// The "very high-resolution texture" is a coherent leaf-cluster field evaluated per-pixel, at a
+// level-aware frequency — so up close it reads as crisp leaf detail (not grain), and far it stays
+// low-frequency enough to read as clean canopy (no fuzz). A y-up relief normal keeps foliage lit
+// by sky/sun (no darkening); a deeper band only kicks in on coarse leaves for thickness.
 
-// High-freq procedural leaf-cluster depth field (world units; densest detail ~0.3-1 m).
-// This plays the role of a very-high-resolution foliage texture: per-pixel mottling that
-// survives at long view distance because it's evaluated at the pixel, not baked into voxels.
-fn ssdmDens(p: vec3f) -> f32 {
-  let a = noise3(p * 2.2) * 0.5 + 0.5;            // ~1-2 m leaf clusters
-  let b = noise3(p * 9.0 + vec3f(7.3, 13.1, 5.7)) * 0.5 + 0.5;  // fine leaves ~0.1-0.3 m
-  let mo = noise3(p * 4.0 + 21.7) * 0.5 + 0.5;    // albedo mottle
-  return smoothstep(0.42, 0.85, a) * mix(0.3, 1.0, b) * mix(0.55, 1.0, mo);
-}
-// Gradient pointing toward decreasing density (outward, toward the canopy shell).
-fn ssdmGrad(p: vec3f, e: f32) -> vec3f {
-  return normalize(vec3f(
-    ssdmDens(p + vec3f(e, 0.0, 0.0)) - ssdmDens(p - vec3f(e, 0.0, 0.0)),
-    ssdmDens(p + vec3f(0.0, e, 0.0)) - ssdmDens(p - vec3f(0.0, e, 0.0)),
-    ssdmDens(p + vec3f(0.0, 0.0, e)) - ssdmDens(p - vec3f(0.0, 0.0, e))));
+// Coherent leaf-cluster detail at frequency k (k = features-per-voxel).
+fn ssdmK(p: vec3f, k: f32) -> f32 {
+  let a = noise3(p * k) * 0.5 + 0.5;
+  let b = noise3(p * k * 2.5 + vec3f(7.3, 13.1, 5.7)) * 0.5 + 0.5;
+  let c = noise3(p * k * 5.0 + vec3f(21.7, 8.1, 3.3)) * 0.5 + 0.5;
+  return clamp(a * 0.5 + b * 0.32 + c * 0.18, 0.0, 1.0);
 }
 
 fn ssdmDisplace(ro: vec3f, rd: vec3f, h: Hit) -> Hit {
   let L = h.level;
-  if (L < 4) { return h; }        // near levels already have real voxel foliage
   let p0 = ro + rd * h.t;
   let vs = vsOf(L);
-  // band scales with the level's voxel size so displacement reads at medium AND far range
-  // (proportional to the coarse voxel instead of a fixed huge band). Clamp so near levels get
-  // a modest thickness and far ones get thick, solid-looking canopy.
-  let band = clamp(vs * 4.0, 3.0, 48.0);
-  let N = 48;
-  var acc = 0.0;
+  // Constant texel density = the 'very high-resolution texture': feature frequency follows the
+  // per-pixel world footprint at this distance (texels/radian over range), so detail is crisp
+  // up close, automatically mips down cleanly with distance, and never degenerates into grain.
+  let hAmp = clamp(f32(u.lod.w) * 0.01, 0.0, 4.0);   // adjustable displacement height
+  let texels = u.res.x / u.res.z;   // pixels per radian proxy (width / tanHalfFov)
+  let k = clamp(0.5 * texels / max(h.t, 0.5), 0.35, 26.0);
+  let e = min(max(vs, 0.25) * 0.5, h.t * 0.01 + 0.15);   // relief epsilon ~ a few px footprint
+  let hx = ssdmK(p0 + vec3f(e, 0.0, 0.0), k) - ssdmK(p0 - vec3f(e, 0.0, 0.0), k);
+  let hz = ssdmK(p0 + vec3f(0.0, 0.0, e), k) - ssdmK(p0 - vec3f(0.0, 0.0, e), k);
+  let S = 1.0 / e;
+  // y-up relief bump: keeps foliage facing sky/sun -> bright, and detail is lit directional (crisp).
+  // height multiplier scales the relief slope so 'displacement height' is adjustable.
+  let bump = vec3f(-hx * S * hAmp, 1.0, -hz * S * hAmp);
+  let base = select(vec3f(0.0, 1.0, 0.0), h.n, dot(h.n, h.n) > 0.5);
+  let n = normalize(mix(normalize(base), bump, 0.55));
+
+  // keep the base colour INTACT; detail shows through lighting only (no dark grain mask).
+  let m = ssdmK(p0, k);
+  let lit = clamp(1.0 + 0.12 * hAmp * (m * 2.0 - 1.0), 0.8, 1.22);
+
+  // thickness displacement only on coarse (far) foliage: solid, layered canopy at range.
   var tN = h.t;
-  var hitIdx = -1;
-  var idx = 1;
-  while (idx <= N && hitIdx < 0) {
-    let frac = f32(idx) / f32(N);
-    let p = p0 + rd * band * frac;
-    acc += ssdmDens(p) * (band / f32(N));
-    if (acc > 1.0) { hitIdx = idx; tN = h.t + band * frac; }
-    idx += 1;
+  let depthK = 0.0;
+  if (L >= 6) {
+    let band = min(44.0, vs * 4.0) * hAmp;
+    let N = 44;
+    var acc = 0.0;
+    var hitIdx = -1;
+    var idx = 1;
+    while (idx <= N && hitIdx < 0) {
+      let frac = f32(idx) / f32(N);
+      acc += ssdmK(p0 + rd * band * frac, k) * (band / f32(N));
+      if (acc > 1.0) { hitIdx = idx; tN = h.t + band * frac; }
+      idx += 1;
+    }
   }
-  if (hitIdx < 0) { tN = h.t; }   // sparse gap: keep the shell and shade normally
-  let e = max(1.0, 0.05 * vs);
-  let dp = p0 + rd * (tN - h.t);
-  let n = ssdmGrad(dp, e);
-  let d = ssdmDens(dp);
-  let depthK = clamp((tN - h.t) / max(band, 1e-3), 0.0, 1.0);
-  // source albedo already holds the coarse canopy tint; add per-pixel leaf mottle + thickness
-  // shading: bright outer faces, darker through accumulated interior depth, sparse gaps lower
-  // the albedo so thin canopy reads wispy.
-  let lit = clamp(0.35 + 0.65 * d + 0.25 * (1.0 - ssdmDens(dp + n * e)) - 0.35 * depthK, 0.0, 1.0);
+
   let c = vec3f(f32(h.vox & 255u), f32((h.vox >> 8u) & 255u), f32((h.vox >> 16u) & 255u));
   let nc = clamp(c * lit, vec3f(0.0), vec3f(255.0));
   var outh = h;
   outh.t = tN;
-  outh.n = select(n, -n, dot(n, -rd) < 0.0);
+  outh.n = n;
   outh.vox = (h.vox & 0xFF000000u) | (u32(nc.z) << 16u) | (u32(nc.y) << 8u) | u32(nc.x);
   return outh;
 }
@@ -455,7 +460,7 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   gSteps = 0;
   gLimit = MAX_STEPS;
   var h = trace(ro, rd, 0.0, tMax, 0);
-  if (i32(u.lod.z) == 1 && h.ok && (h.vox >> 24u) == MAT_LEAF) {
+  if (i32(u.lod.z) == 1 && h.ok && ((h.vox >> 24u) == MAT_LEAF || (h.vox >> 24u) == MAT_GRASS)) {
     h = ssdmDisplace(ro, rd, h);
   }
 
