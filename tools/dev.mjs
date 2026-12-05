@@ -21,8 +21,8 @@ const port = Number(process.env.PORT ?? 9259);
 const vite = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx',
   ['vite', '--port', String(port), '--strictPort', '--host'], { cwd: root, stdio: 'inherit' });
 
-const url = `http://localhost:${port}`;
-setTimeout(() => console.log(`dev: serving at ${url} (add ?ssdm=1 for the SSDM experiment)`), 2500);
+const url = `http://localhost:${port}?ssdm=1`;
+setTimeout(() => console.log(`dev: serving at ${url}`), 2500);
 
 // 3. optionally open in a WebGPU-capable Chrome — delegate to the robust script, which
 //    forces a fresh X11/Vulkan instance via a dedicated --user-data-dir. A running Chrome

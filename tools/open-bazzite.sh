@@ -8,7 +8,7 @@
 # actually gets an adapter. (It keeps its own localStorage, so !HUD settings persist.)
 set -euo pipefail
 
-URL="${1:-http://localhost:9259}"
+URL="${1:-http://localhost:9259/?ssdm=1}"
 PROFILE="${VOXEL_CHROME_PROFILE:-${HOME}/.cache/voxel-chrome}"
 FLAGS=(--ozone-platform=x11
        --ignore-gpu-blocklist --enable-unsafe-webgpu

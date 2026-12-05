@@ -200,6 +200,9 @@ export class VoxelRenderer {
     this.ready.fill(false);
   }
 
+  /** Turn SSDM on/off live (no clipmap re-stream — it's just a per-pixel flag). */
+  setSsdm(v: boolean): void { this.ssdm = v; }
+
   /** Recenters every clipmap level on the camera and returns the regions that need regenerating. */
   private planJobs(cam: number[], initBudget: number): Job[] {
     const jobs: Job[] = [];

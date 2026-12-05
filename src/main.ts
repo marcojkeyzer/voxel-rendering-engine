@@ -90,7 +90,7 @@ async function main() {
     sunEl, flySpeed, scale, zoomFov, upMode, voxel: r.baseVoxelSize, lod: r.lodSize,
     px: pos[0], py: pos[1], pz: pos[2], yaw, pitch, fly: fly ? 1 : 0,
   }));
-  const ssdmOn = new URLSearchParams(location.search).get('ssdm') === '1';
+  let ssdmOn = new URLSearchParams(location.search).get('ssdm') === '1';
   r.configure({ baseVoxelSize: saved.voxel, lodSize: saved.lod, ssdm: ssdmOn });
 
   let yaw = 0.6, pitch = -0.05, fly = false, vy = 0, ground = hs[si];
@@ -166,6 +166,7 @@ async function main() {
     (v) => { zoomFov = v; },
     (v) => `${v.toFixed(0)}°`);
   select('Upscale', ['None', 'Nearest', 'Linear', 'Sharpen'], () => upMode, (v) => { upMode = v; });
+  select('SSDM foliage', ['Off', 'On'], () => (ssdmOn ? 1 : 0), (v) => { ssdmOn = v === 1; r.setSsdm(ssdmOn); });
 
   // --- teleport to the screenshot locations (the elevated ones fly, so they don't fall)
   type Loc = { pos: number[]; yaw: number; pitch: number; fly: boolean; sunEl?: number; voxel?: number; lod?: number };
